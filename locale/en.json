@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Markdown Memory (dsh-memory-files)",
+    "description": "Long-term memory for DSH backed by Markdown files: injects the global and current-project MEMORY.md indexes, and provides memory_search, memory_read, memory_write, and memory_forget tools."
+  }
+}

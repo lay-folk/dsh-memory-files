@@ -1,0 +1,6 @@
+# Bundle patch for dsh-memory-files.
+# Install from this directory with plugin_manager install_bundle (target: E:\DSH\dsh-memory-files).
+- insert:
+    - id: dsh-memory-files
+      name: dsh-memory-files
+      config: {}
