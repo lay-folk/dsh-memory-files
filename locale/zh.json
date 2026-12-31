@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Markdown 长期记忆 (dsh-memory-files)",
-    "description": "DSH 长期记忆：自动注入全局与当前项目 MEMORY.md 索引，提供 memory_search / memory_read / memory_write / memory_forget 工具，按工作区隔离项目记忆。"
+    "description": "DSH 长期记忆：自动注入全局与当前项目 MEMORY.md 索引，提供 memory_search / memory_read / memory_write / memory_forget 与 memory_workspace_rules 工具，按工作区隔离项目记忆与工作区规则，并在 Web 端提供记忆管理面板与设置页。"
   }
 }

@@ -1,15 +1,124 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import {
+  MANAGED_SETTINGS_KEYS,
+  SETTINGS_DEFAULTS,
+  buildEffectiveConfig,
+  copyMigrationItems,
+  loadSavedSettings,
+  planMigration,
+  publicSettings,
+  removeMigratedOldDirs,
+  resolveRoots,
+  settingsFilePath,
+  validateSettingsPatch,
+  writeSavedSettings,
+} from './settings.mjs'
+import { installMemoryRpc } from './rpc.mjs'
 
 export const name = 'dsh-memory-files'
-export const inject = ['tools', 'systemPrompt']
+export const inject = ['tools', 'systemPrompt', 'webServer', 'connection']
 
 const SECTION_NAME = 'dsh-memory-files:index'
 const SECTION_ORDER = 130
 const DEFAULT_MAX_INDEX_CHARS = 60000
 const AUTO_INDEX_SECTION = '## DSH 新增条目（memory_write 自动维护）'
 const MEMORY_TYPES = new Set(['user', 'feedback', 'project', 'reference'])
+const WORKSPACE_RULES_DIR = 'workspace-rules'
+const WORKSPACE_RULES_MD = 'rules.md'
+const WORKSPACE_RULES_STATE_FILE = 'state.json'
+const DEFAULT_WORKSPACE_RULES_MAX_TRIGGERS = 8
+const WORKSPACE_RULES_STATE_VERSION = 2
+const WORKSPACE_RULES_TRIGGER_RE = /(?:更新|刷新|同步)(?:一下|下)?(?:当前|本|这个)?(?:工作区规则|工作区规则索引)/i
+
+// 自动触发词过滤：常规、容易混淆的词一律不进工作区规则；只用专用词/组合词。
+const TRIGGER_GENERIC_TERMS = new Set([
+  '测试', '数据', '规则', '更新', '刷新', '同步', '环境', '账号', '密码', '问题', '项目', '文件',
+  '继续', '提交', '查看', '确认', '系统', '配置', '接口', '页面', '功能', '需求', '文档', '记录',
+  '结果', '检查', '处理', '流程', '方法', '方案', '说明', '注意事项', '清单', '约定', '口径', '背景',
+  '细节', '总结', '入口', '机制', '实现', '规范', '标准', '要求', '示例', '经验', '工具', '脚本',
+  '命令', '操作', '步骤', '验证', '记忆', '工作区', '全局', '当前', '新增', '修改', '删除', '写入',
+  '读取', '搜索', '加载', '会话', '内容', '信息', '使用', '通用', '平台', '指南', '总览', '汇总',
+  '模板', '边界', '变更', '影响', '建议', '注意', '常用', '参考', '速查', '分类', '目录', '索引',
+  '备注', '触发词', '主题', '报告', '日志', '组件', '方法', '过程', '原因', '时间', '版本', '功能',
+  '能力', '范围', '服务', '运行', '执行', '开始', '结束', '失败', '成功', '正常', '异常', '错误',
+  '状态', '参数', '字段', '用户', '硬规则', '全局硬规则', '禅道', '回归', '冒烟', '冒烟测试', '提单',
+  '缺陷', '修复', '构建', '发布', '部署', '权限', '菜单', '基线', '分支', '仓库', '计划', '进度',
+  '质量', '排查', '定位', '复核', '关闭', '激活', '通过', '阻塞', '待确认', '查询', '列表', '详情',
+  '代码', '重构', '工作区规则', '工作区规则索引', '全局记忆', '项目记忆', '记忆系统', '业务流程',
+  '操作路线', '功能清单', '开发计划', '测试执行', '测试规则', '测试过程', '过程异常', '异常预防',
+  '问题排查', '触发验证', '直接触发', '验证与清理', '改动', '自动同步', '定期', '提取', '补充',
+  '重新', '每次', '所有', '全部', '本次', '以上', '以下', '上面', '下面', '部分', '完整', '详细',
+  '用户定义', '用户指出', '用户纠正', '后建立', '不是全局记忆吗', '每次都要提醒', '已装入本机',
+  '单一详版', '后续所有项目适用', '复审既有', '是否真', '历史经验', '专属诊断不适用', '现行方式见文末',
+  '桌面设计', '实现与复刻', '重梳理', '依据与', '完成功能测试轮次', '功能冒烟二批', '冒烟测试轮次',
+  '基于在线', '已完成', '无此功能', '文档读写', '定时同步复刻仓库', '测试规则分类总', '新会话测试开工加载',
+  '必须用本轮新', '正文必须清晰简洁', '测试工作默认', '过程异常与预防', '首轮实战沉淀', '清理交给脚本',
+  '不要把提问当执行任务', '用户提问时先回答', '业务流程与操作路线', '需求与开发基线', '禅道剩余',
+  '修改提交',
+])
+const TRIGGER_GENERIC_AFFIXES = [
+  '注意事项', '规则集', '规则', '说明', '指南', '清单', '约定', '口径', '流程', '要求', '方法', '方案',
+  '总览', '汇总', '记录', '规范', '标准', '模板', '入口', '机制', '实现', '总结', '示例', '问题',
+  '情况', '场景', '索引', '目录', '文件', '文档', '笔记', '教程', '手册', '速查', '参考', '备注',
+  '细节', '背景', '补充', '更新', '分类', '通用', '大全', '详解', '实操', '避坑', '入口',
+  '冒烟测试', '冒烟', '回归', '测试', '验证', '复核', '排查', '定位', '部署', '发布', '构建',
+  '缺陷', '提单', '修复', '过程', '状态', '边界', '硬规则', '用户', '用户要求', '用户纠正',
+]
+const TRIGGER_GENERIC_PREFIXES = [
+  '当前', '全局', '项目', '通用', '新版', '旧版', '关于', '如何', '怎么', '为什么', '所有', '全部',
+  '每轮', '本次', '新增', '新完成', '已完成', '常规', '常用', '相关', '各类', '各种', '一条', '几条',
+]
+const TRIGGER_TECH_STOPWORDS = new Set([
+  'the', 'and', 'for', 'with', 'from', 'this', 'that', 'use', 'how', 'what', 'why', 'when', 'where',
+  'test', 'tests', 'testing', 'data', 'file', 'files', 'rule', 'rules', 'update', 'updates', 'error',
+  'errors', 'tool', 'tools', 'code', 'review', 'check', 'checks', 'your', 'you', 'not', 'are', 'was',
+  'were', 'has', 'have', 'will', 'can', 'should', 'could', 'would', 'its', 'into', 'out', 'new', 'old',
+  'all', 'any', 'one', 'two', 'per', 'via', 'pre', 'non', 'doc', 'docs', 'note', 'notes', 'todo',
+  'api', 'markdown', 'memory', 'read', 'write', 'search', 'build', 'node', 'json', 'text', 'line',
+  'lines', 'task', 'tasks', 'project', 'global', 'index', 'section', 'content', 'type', 'name', 'title',
+  'description', 'true', 'false', 'null', 'none', 'http', 'https', 'www', 'com', 'org', 'net', 'html',
+  'css', 'javascript', 'typescript', 'script', 'scripts', 'string', 'number', 'object', 'array', 'value',
+  'values', 'item', 'items', 'list', 'lists', 'path', 'paths', 'dir', 'page', 'pages', 'view', 'views',
+  'form', 'table', 'user', 'users', 'admin', 'system', 'default', 'config', 'settings', 'status', 'info',
+  'bug', 'bugs', 'mes', 'wms', 'dsh', 'pda', 'sop', 'rest', 'app', 'apps', 'web', 'repo', 'wiki',
+  'token', 'tokens', 'enter', 'esc', 'console', 'master', 'force', 'pull', 'push', 'fetch', 'rebase',
+  'commit', 'commits', 'checkout', 'deploy', 'pass', 'fail', 'failed', 'active', 'resolved', 'blocked',
+  'fixed', 'success', 'failure', 'close', 'closed', 'open', 'run', 'main', 'key', 'keys', 'desktop',
+  'windows', 'mac', 'macos', 'linux', 'android', 'ios', 'upload', 'uploads', 'uploaded', 'download',
+  'save', 'saved', 'latest', 'newer', 'more', 'less', 'must', 'may', 'might', 'also', 'just', 'then',
+  'than', 'over', 'under', 'after', 'before', 'while', 'during', 'again', 'still', 'even', 'every',
+  'some', 'such', 'same', 'other', 'another', 'both', 'either', 'neither', 'nor', 'but', 'because',
+  'so', 'if', 'else', 'which', 'who', 'whom', 'whose', 'yes', 'no', 'done', 'doing', 'made', 'make',
+  'makes', 'making', 'get', 'gets', 'got', 'take', 'takes', 'taken', 'give', 'gives', 'given', 'go',
+  'goes', 'going', 'gone', 'come', 'comes', 'coming', 'came', 'put', 'puts', 'putting', 'let', 'lets',
+  'keep', 'keeps', 'keeping', 'kept', 'need', 'needs', 'needed', 'want', 'wants', 'wanted', 'think',
+  'know', 'knows', 'known', 'see', 'sees', 'seen', 'look', 'looks', 'looking', 'found', 'find', 'finds',
+  'finding', 'tell', 'tells', 'say', 'says', 'said', 'used', 'using', 'based', 'first', 'last', 'next',
+  'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'only', 'off', 'on', 'means',
+  'turning', 'continue', 'continues', 'current', 'cases', 'case', 'don', 'switch', 'different',
+  'zengs', 'older', 'longer', 'exists', 'present', 'evidence', 'plus', 'trigger', 'triggers',
+  'conditions', 'condition', 'intermittent', 'issues', 'issue', 'strict', 'level', 'structure',
+  'existing', 'artifact', 'uses', 'deliverables', 'exactly', 'each', 'overwrite', 'feedback', 'reference',
+  'roles', 'role', 'secret', 'secrets', 'skill', 'toolkit', 'v1', 'v2', 'v3', 'sql', 'xml', 'yaml', 'yml',
+  'md', 'txt', 'log', 'url', 'uri', 'id', 'ids', 'ui', 'ux', 'pc', 'os', 'js', 'ts', 'cjs', 'mjs', 'stdout',
+  'stderr', 'get/post', 'add/commit/push', 'commit/push', 'y-n', 'readme', 'setup', 'install', 'installed',
+  'start', 'stop', 'end', 'add', 'fix', 'fixes', 'try', 'set', 'sets', 'show', 'shows', 'help', 'helpful',
+  'guide', 'manual', 'checklist', 'template', 'example', 'examples', 'sample', 'samples', 'common',
+  'general', 'platform', 'service', 'services', 'server', 'client', 'module', 'modules', 'package',
+  'packages', 'version', 'versions', 'release', 'releases', 'feature', 'features', 'requirement',
+  'requirements', 'document', 'documents', 'project', 'projects', 'put', 'puts', 'enter', 'esc',
+  'agent', 'agents', 'actions', 'git', 'tms', 'feed', 'uat', 'cover', 'self-maintained', 'self',
+  'maintained', 'automation', 'workflow', 'workflows', 'handler', 'handlers', 'middleware', 'frontend',
+  'backend', 'database', 'server', 'servers', 'client', 'clients', 'request', 'requests', 'response',
+  'responses', 'param', 'params', 'parameter', 'parameters', 'option', 'options', 'flag', 'flags',
+  'vpn', 'cleanup', 'sync', 'connect',
+  'chinese', 'english', 'kb',
+])
+const TRIGGER_TECH_WHITELIST = new Set([
+  'nginx', 'runbook', 'wxapkg', 'curl', 'xsrf', 'webhook', 'docker', 'gitignore',
+])
 
 function isObject(value) {
   return value !== null && typeof value === 'object'
@@ -17,23 +126,6 @@ function isObject(value) {
 
 function cfgOf(config) {
   return isObject(config) ? config : {}
-}
-
-function resolveRoots(config) {
-  const cfg = cfgOf(config)
-  const base = process.env.DSH_HOME
-    ? path.join(process.env.DSH_HOME, 'memory')
-    : path.join(os.homedir(), '.dsh', 'memory')
-  const root = typeof cfg.root === 'string' && cfg.root.trim() !== ''
-    ? path.resolve(cfg.root.trim())
-    : base
-  const globalDir = typeof cfg.globalDir === 'string' && cfg.globalDir.trim() !== ''
-    ? path.resolve(cfg.globalDir.trim())
-    : path.join(root, 'global')
-  const projectsDir = typeof cfg.projectsDir === 'string' && cfg.projectsDir.trim() !== ''
-    ? path.resolve(cfg.projectsDir.trim())
-    : path.join(root, 'projects')
-  return { root, globalDir, projectsDir }
 }
 
 function projectSlug(cwd) {
@@ -106,24 +198,10 @@ function workspaceMainDirectory(ctx, workspace) {
 function resolveCurrentProject(ctx, session, roots) {
   const workspace = workspaceForSession(ctx, session)
   if (workspace && typeof workspace.id === 'string') {
-    const slug = workspaceSlug(workspace)
-    if (slug) {
-      const dir = path.join(roots.projectsDir, slug)
-      const title = typeof workspace.title === 'string' && workspace.title.trim() !== ''
-        ? singleLine(workspace.title)
-        : slug
-      return {
-        kind: 'workspace',
-        workspaceId: workspace.id,
-        slug,
-        title,
-        display: title,
-        dir,
-        index: path.join(dir, 'MEMORY.md'),
-        mainDirectory: workspaceMainDirectory(ctx, workspace),
-        matchedCwd: null,
-        sessionCwd: sessionCwd(session, ctx),
-      }
+    const project = projectForWorkspace(ctx, workspace, roots)
+    if (project) {
+      project.sessionCwd = sessionCwd(session, ctx)
+      return project
     }
   }
   const cwd = sessionCwd(session, ctx)
@@ -210,18 +288,24 @@ function parseFrontmatter(raw) {
   if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1)
   const match = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(text)
   const body = match ? text.slice(match[0].length) : text
-  const fm = { has: Boolean(match), name: '', description: '', type: '', body, title: '' }
+  const fm = { has: Boolean(match), name: '', description: '', type: '', triggers: [], body, title: '' }
   if (match) {
     let inMetadata = false
+    let inTriggers = false
     for (const line of match[1].split(/\r?\n/)) {
       if (/^[ \t]+/.test(line)) {
         if (inMetadata) {
           const typeMatch = /^[ \t]+type:[ \t]*(.*)$/.exec(line)
           if (typeMatch) fm.type = unquote(typeMatch[1])
         }
+        if (inTriggers) {
+          const itemMatch = /^[ \t]+-[ \t]*(.*)$/.exec(line)
+          if (itemMatch) fm.triggers.push(unquote(itemMatch[1].trim()))
+        }
         continue
       }
       inMetadata = false
+      inTriggers = false
       const kv = /^([A-Za-z0-9_-]+):[ \t]*(.*)$/.exec(line)
       if (!kv) continue
       const key = kv[1]
@@ -236,6 +320,17 @@ function parseFrontmatter(raw) {
         fm.name = unquote(value)
       } else if (key === 'description') {
         fm.description = unquote(value)
+      } else if (key === 'triggers') {
+        const trimmed = value.trim()
+        if (trimmed === '') {
+          inTriggers = true
+        } else {
+          const inline = trimmed.replace(/^\[/, '').replace(/\]$/, '')
+          for (const part of inline.split(/[,，、;；]/)) {
+            const item = unquote(part.trim())
+            if (item !== '') fm.triggers.push(item)
+          }
+        }
       }
     }
   }
@@ -267,9 +362,11 @@ function readEntryObject(filePath, scope, fileName) {
       description: fm.description || '',
       type: fm.type || '',
       title: fm.title || fm.name || fileName.replace(/\.md$/i, ''),
+      triggers: normalizeTriggerList([...(fm.triggers || []), ...parseBodyTriggers(fm.body)]) || [],
       body: fm.body,
       raw,
       mtimeMs: stat.mtimeMs,
+      size: stat.size,
     }
   } catch {
     return null
@@ -491,14 +588,18 @@ function yamlScalar(value) {
   return JSON.stringify(text)
 }
 
-function buildFrontmatter(entryName, description, type, body) {
+function buildFrontmatter(entryName, description, type, body, triggers) {
   const cleanBody = String(body ?? '').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\s+$/, '')
+  const triggerLines = Array.isArray(triggers) && triggers.length > 0
+    ? ['triggers:', ...triggers.map((item) => `  - ${yamlScalar(item)}`)]
+    : []
   return [
     '---',
     `name: ${yamlScalar(entryName)}`,
     `description: ${yamlScalar(description)}`,
     'metadata:',
     `  type: ${yamlScalar(type)}`,
+    ...triggerLines,
     '---',
     '',
     cleanBody,
@@ -622,6 +723,565 @@ function writeProjectMetadata(project) {
   } catch { /* metadata is best-effort */ }
 }
 
+function normalizeTriggerList(value) {
+  if (!Array.isArray(value)) return null
+  const result = []
+  const seen = new Set()
+  for (const item of value) {
+    if (typeof item !== 'string') continue
+    const text = singleLine(item)
+      .replace(/^[`"'“”‘’]+|[`"'“”‘’]+$/g, '')
+      .replace(/^[-*·]\s*/, '')
+      .replace(/[。，,；;：:]+$/g, '')
+      .trim()
+    if (text.length < 2 || text.length > 40) continue
+    const key = text.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    result.push(text)
+    if (result.length >= 20) break
+  }
+  return result
+}
+
+function parseBodyTriggers(body) {
+  const text = String(body ?? '')
+  const collected = []
+  const linePattern = /^(?:[ \t]*[-*][ \t]*)?(?:#{2,6}[ \t]*)?(?:\*\*)?(?:触发词|命中词|触发关键词)(?:\*\*)?[ \t]*[:：][ \t]*(.+)$/gm
+  let match
+  while ((match = linePattern.exec(text)) !== null) {
+    for (const part of match[1].split(/[,，、;；|｜]/)) {
+      const item = part.replace(/^[`"'“”‘’]+|[`"'“”‘’]+$/g, '').trim()
+      if (item !== '') collected.push(item)
+    }
+  }
+  const headingPattern = /^#{2,6}[ \t]*(触发词|命中词|触发关键词)[ \t]*$/gm
+  while ((match = headingPattern.exec(text)) !== null) {
+    const rest = text.slice(match.index + match[0].length)
+    const endMatch = /\r?\n#{1,6}[ \t]/.exec(rest)
+    const section = endMatch ? rest.slice(0, endMatch.index) : rest
+    let started = false
+    for (const rawLine of section.split(/\r?\n/)) {
+      const trimmed = rawLine.trim()
+      if (trimmed === '') {
+        if (started) break
+        continue
+      }
+      if (trimmed.length > 60) {
+        if (started) break
+        continue
+      }
+      started = true
+      const line = trimmed.replace(/^[-*·]\s*/, '').replace(/^\d+[.)、]\s*/, '')
+      if (line === '') continue
+      for (const part of line.split(/[,，、;；|｜]/)) {
+        const item = part.replace(/^[`"'“”‘’]+|[`"'“”‘’]+$/g, '').trim()
+        if (item !== '') collected.push(item)
+      }
+    }
+  }
+  return collected
+}
+
+function stripCjkAffixes(word) {
+  let current = word
+  let changed = true
+  while (changed) {
+    changed = false
+    for (const prefix of TRIGGER_GENERIC_PREFIXES) {
+      if (current.startsWith(prefix) && current.length - prefix.length >= 2) {
+        current = current.slice(prefix.length)
+        changed = true
+      }
+    }
+    for (const suffix of TRIGGER_GENERIC_AFFIXES) {
+      if (current.endsWith(suffix) && current.length - suffix.length >= 2) {
+        current = current.slice(0, -suffix.length)
+        changed = true
+      }
+    }
+  }
+  return current
+}
+
+function isNoiseTechToken(token, entry) {
+  const lower = token.toLowerCase()
+  const stem = String(entry?.file || entry?.name || '').replace(/\.md$/i, '').toLowerCase()
+  if (stem && (lower === stem || lower.replace(/[-_]/g, '') === stem.replace(/[-_]/g, ''))) return true
+  if (/^(?:feedback|project|reference|user|test-case|regress)-/.test(lower)) return true
+  const parts = lower.split(/[._\/-]+/).filter(Boolean)
+  if (parts.some((part) => part.length === 1)) return true
+  if (parts.length > 1 && parts.every((part) => TRIGGER_TECH_STOPWORDS.has(part))) return true
+  if (parts.length > 1 && parts.every((part) => /^(?:pass|fail|failed|blocked|resolved|fixed|active|success|failure|closed)\d*$/i.test(part))) return true
+  if (/^[0-9a-f]{6,}$/i.test(lower) && /[a-f]/i.test(lower) && /\d/.test(lower)) return true
+  if (parts.some((part) => /^[0-9a-f]{7,}$/i.test(part) && /[a-f]/i.test(part) && /\d/.test(part))) return true
+  return false
+}
+
+function isMeaningfulTechToken(token, entry) {
+  if (token.length < 3 || token.length > 48) return false
+  if (/^\d+$/.test(token)) return false
+  const lower = token.toLowerCase()
+  if (TRIGGER_TECH_STOPWORDS.has(lower)) return false
+  if (isNoiseTechToken(token, entry)) return false
+  const hasDigit = /\d/.test(token)
+  const hasSeparator = /[._\/-]/.test(token)
+  const hasCamel = /[a-z][A-Z]/.test(token) || /^[A-Z]{2,}[a-z]/.test(token)
+  const isAcronym = /^[A-Z]{2,}$/.test(token)
+  const isTitleCase = /^[A-Z][a-z]+(?:[A-Z][a-z]+)*$/.test(token)
+  if (!hasDigit && !hasSeparator && !hasCamel && !isAcronym && !isTitleCase && !TRIGGER_TECH_WHITELIST.has(lower)) return false
+  if (isAcronym && lower.length <= 2) return false
+  return true
+}
+
+function isGenericCjkCandidate(text) {
+  if (text.length < 3 || text.length > 12) return true
+  if (TRIGGER_GENERIC_TERMS.has(text)) return true
+  for (const term of TRIGGER_GENERIC_TERMS) {
+    if (term.length < 2) continue
+    if (!text.includes(term)) continue
+    const rest = text.split(term).join('')
+    if (rest.length < 2) return true
+  }
+  return false
+}
+
+function extractAutoTriggers(entry) {
+  const title = singleLine(entry.title)
+  const description = singleLine(entry.description)
+  const technical = []
+  const techPattern = /[A-Za-z][A-Za-z0-9_]*(?:\[\])?(?:[._\/-][A-Za-z0-9_]+)*(?:\[\])?/g
+  for (const source of [title, description]) {
+    let matched
+    while ((matched = techPattern.exec(source)) !== null) {
+      const token = matched[0]
+      if (isMeaningfulTechToken(token, entry)) technical.push(token)
+    }
+  }
+  const compounds = []
+  const cjkRuns = title.match(/[\u4e00-\u9fff]{2,}/g) || []
+  for (const run of cjkRuns) {
+    const stripped = stripCjkAffixes(run)
+    if (!/^[\u4e00-\u9fff]{3,12}$/.test(stripped)) continue
+    if (isGenericCjkCandidate(stripped)) continue
+    compounds.push(stripped)
+  }
+  return [...technical, ...compounds]
+}
+
+function deriveTriggers(entry, maxTriggers) {
+  const limit = Number.isFinite(maxTriggers) && maxTriggers > 0
+    ? Math.floor(maxTriggers)
+    : DEFAULT_WORKSPACE_RULES_MAX_TRIGGERS
+  const explicit = normalizeTriggerList([
+    ...(Array.isArray(entry.triggers) ? entry.triggers : []),
+    ...parseBodyTriggers(entry.body || ''),
+  ]) || []
+  const auto = extractAutoTriggers(entry)
+  const result = []
+  const seen = new Set()
+  for (const candidate of [...explicit, ...auto]) {
+    const text = singleLine(candidate)
+    if (text.length < 2 || text.length > 40) continue
+    const lower = text.toLowerCase()
+    const isExplicit = explicit.some((item) => item.toLowerCase() === lower)
+    if (!isExplicit) {
+      if (TRIGGER_GENERIC_TERMS.has(text)) continue
+      if (TRIGGER_TECH_STOPWORDS.has(lower)) continue
+    }
+    if (seen.has(lower)) continue
+    seen.add(lower)
+    result.push(text)
+    if (result.length >= limit) break
+  }
+  return result
+}
+
+function sanitizeRuleText(value, maxChars) {
+  return truncate(
+    singleLine(value)
+      .replace(/^#{1,6}\s*/, '')
+      .replace(/[*_`>]+/g, '')
+      .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1'),
+    maxChars,
+  )
+}
+
+function summarizeBodyTopic(body) {
+  for (const rawLine of String(body ?? '').split(/\r?\n/)) {
+    let line = rawLine.trim()
+    if (line === '' || /^#{1,6}\s/.test(line) || /^```/.test(line) || /^\|/.test(line) || /^---/.test(line)) continue
+    line = line.replace(/^[-*+]\s+/, '').replace(/^\d+[.)、]\s+/, '').replace(/^>\s*/, '')
+    const summary = sanitizeRuleText(line, 160)
+    if (summary !== '') return summary
+  }
+  return ''
+}
+
+function processEntryForRules(entry, maxTriggers) {
+  const title = sanitizeRuleText(entry.title || entry.name || entry.file, 80) || entry.file
+  const topic = sanitizeRuleText(entry.description, 160) || summarizeBodyTopic(entry.body) || '（无描述）'
+  const triggers = deriveTriggers(entry, maxTriggers)
+  return {
+    scope: entry.scope,
+    file: entry.file,
+    title,
+    topic,
+    triggers,
+    signature: `${Math.round(entry.mtimeMs)}:${entry.size ?? 0}`,
+  }
+}
+
+function workspaceRulesMaxTriggers(cfg) {
+  const raw = cfg.workspaceRulesMaxTriggers
+  return Number.isFinite(raw) && raw > 0 ? Math.min(20, Math.floor(raw)) : DEFAULT_WORKSPACE_RULES_MAX_TRIGGERS
+}
+
+function projectForWorkspace(ctx, workspace, roots) {
+  if (!isObject(workspace) || typeof workspace.id !== 'string' || workspace.id === '') return null
+  const slug = workspaceSlug(workspace)
+  if (!slug) return null
+  const dir = path.join(roots.projectsDir, slug)
+  const title = typeof workspace.title === 'string' && workspace.title.trim() !== ''
+    ? singleLine(workspace.title)
+    : slug
+  return {
+    kind: 'workspace',
+    workspaceId: workspace.id,
+    slug,
+    title,
+    display: title,
+    dir,
+    index: path.join(dir, 'MEMORY.md'),
+    mainDirectory: workspaceMainDirectory(ctx, workspace),
+    matchedCwd: null,
+    sessionCwd: undefined,
+  }
+}
+
+function workspaceRulesFolderName(project) {
+  if (project.kind === 'workspace' && typeof project.workspaceId === 'string' && project.workspaceId.trim() !== '') {
+    return project.slug
+  }
+  return `cwd-${project.slug}`
+}
+
+function workspaceRulesFiles(project, roots) {
+  const dir = path.join(roots.workspaceRulesDir, workspaceRulesFolderName(project))
+  return {
+    dir,
+    rulesFile: path.join(dir, WORKSPACE_RULES_MD),
+    stateFile: path.join(dir, WORKSPACE_RULES_STATE_FILE),
+  }
+}
+
+function renderWorkspaceRulesMarkdown(entries, project, roots, generatedAt) {
+  const globalEntries = entries.filter((entry) => entry.scope === 'global').sort((a, b) => a.file.localeCompare(b.file))
+  const projectEntries = entries.filter((entry) => entry.scope === 'project').sort((a, b) => a.file.localeCompare(b.file))
+  const globalIndexFile = path.join(roots.globalDir, 'MEMORY.md')
+  const projectIndexFile = project.index || project.indexFile || path.join(project.dir, 'MEMORY.md')
+  const projectLabel = project.display || project.title || project.slug
+  const lineFor = (entry) => {
+    const triggers = entry.triggers.length > 0
+      ? entry.triggers.map((item) => `\`${String(item).replace(/`/g, '')}\``).join('、')
+      : '（无，按主题关键词命中）'
+    return `- **${entry.title}**（文件：\`${entry.file}\`）— 主题：${entry.topic}｜触发词：${triggers}`
+  }
+  const lines = [
+    '# DSH 工作区规则索引（dsh-memory-files 自动维护）',
+    '',
+    '> **工作区规则强制执行**：本文件只存索引、主题与触发词，不存规则正文；但命中触发词或主题时**必须**按索引读取对应记忆条目正文并严格执行，不得跳过、不得只凭摘要行动。索引摘要不等于已读正文。',
+    `> 本文件只属于工作区「${projectLabel}」${project.workspaceId ? `（DSH 项目 ID：${project.workspaceId}）` : ''}，仅包含全局记忆与本工作区项目记忆（按工作区 ID 隔离，不同工作区互不干扰）。触发词命中后：全局条目用 \`memory_read\`（scope=global）或读 \`${globalIndexFile}\` 指向的文件；项目条目用 \`memory_read\`（scope=project）或读 \`${projectIndexFile}\` 指向的文件。`,
+    `> 全局记忆索引：${globalIndexFile}`,
+    `> 项目记忆索引：${projectIndexFile}`,
+    `> 生成时间：${generatedAt}`,
+    '',
+    `### 全局记忆（${globalEntries.length} 条）`,
+  ]
+  if (globalEntries.length === 0) lines.push('（暂无条目）')
+  else for (const entry of globalEntries) lines.push(lineFor(entry))
+  lines.push('', `### 项目记忆（${projectEntries.length} 条）`)
+  if (projectEntries.length === 0) lines.push('（暂无条目）')
+  else for (const entry of projectEntries) lines.push(lineFor(entry))
+  return `${lines.join('\n')}\n`
+}
+
+function writeWorkspaceRulesMarkdown(rulesFile, markdown) {
+  try {
+    if (fs.existsSync(rulesFile) && fs.readFileSync(rulesFile, 'utf8') === markdown) {
+      return { changed: false }
+    }
+    atomicWrite(rulesFile, markdown)
+    return { changed: true }
+  } catch (error) {
+    return { changed: false, error: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+function readWorkspaceState(stateFile) {
+  try {
+    if (!fs.existsSync(stateFile)) return null
+    const parsed = JSON.parse(fs.readFileSync(stateFile, 'utf8').replace(/^\uFEFF/, ''))
+    if (!isObject(parsed) || !isObject(parsed.entries)) return { entries: parsed?.entries }
+    return parsed
+  } catch {
+    return null
+  }
+}
+
+function syncWorkspaceRulesForProject(ctx, config, project, options = {}) {
+  const cfg = cfgOf(config)
+  if (cfg.workspaceRules === false) return { ok: false, skipped: true, reason: 'disabled', text: '工作区规则已禁用（workspaceRules=false）。' }
+  if (!project) return { ok: false, skipped: true, reason: 'no_project', text: '当前会话未关联工作区/项目，未生成工作区规则。' }
+  const roots = resolveRoots(cfg)
+  ensureDir(project.dir)
+  if (project.kind === 'workspace') writeProjectMetadata(project)
+  const { dir: rulesDir, rulesFile, stateFile } = workspaceRulesFiles(project, roots)
+  ensureDir(rulesDir)
+  const prevState = readWorkspaceState(stateFile)
+  const prevEntries = isObject(prevState?.entries) ? prevState.entries : {}
+  const maxTriggers = workspaceRulesMaxTriggers(cfg)
+  const allEntries = [
+    ...listEntries(roots.globalDir, 'global'),
+    ...listEntries(project.dir, 'project'),
+  ]
+  const entries = {}
+  const added = []
+  const updated = []
+  let unchanged = 0
+  for (const entry of allEntries) {
+    const key = `${entry.scope}:${entry.file.toLowerCase()}`
+    const signature = `${Math.round(entry.mtimeMs)}:${entry.size ?? 0}`
+    const prev = prevEntries[key]
+    const reusable = !options.refresh
+      && prevState?.version === WORKSPACE_RULES_STATE_VERSION
+      && prev
+      && prev.signature === signature
+      && typeof prev.title === 'string'
+      && typeof prev.topic === 'string'
+      && Array.isArray(prev.triggers)
+    if (reusable) {
+      entries[key] = prev
+      unchanged += 1
+      continue
+    }
+    const processed = processEntryForRules(entry, maxTriggers)
+    if (prev) {
+      const same = prev.signature === processed.signature
+        && prev.title === processed.title
+        && prev.topic === processed.topic
+        && JSON.stringify(prev.triggers) === JSON.stringify(processed.triggers)
+        && prev.scope === processed.scope
+      if (same) {
+        entries[key] = prev
+        unchanged += 1
+      } else {
+        entries[key] = processed
+        updated.push(entry.file)
+      }
+    } else {
+      entries[key] = processed
+      added.push(entry.file)
+    }
+  }
+  const removed = []
+  for (const key of Object.keys(prevEntries)) {
+    if (!entries[key]) removed.push(prevEntries[key]?.file || key)
+  }
+  const entriesChanged = added.length > 0 || updated.length > 0 || removed.length > 0 || !prevState
+  const generatedAt = entriesChanged || typeof prevState?.generatedAt !== 'string'
+    ? new Date().toISOString()
+    : prevState.generatedAt
+  const entryList = Object.values(entries)
+  const markdown = renderWorkspaceRulesMarkdown(entryList, project, roots, generatedAt)
+  const writeResult = writeWorkspaceRulesMarkdown(rulesFile, markdown)
+  const nextState = {
+    version: WORKSPACE_RULES_STATE_VERSION,
+    workspaceId: project.workspaceId ?? null,
+    workspaceSlug: project.slug,
+    title: project.title,
+    mainDirectory: project.mainDirectory ?? null,
+    rulesFile,
+    generatedAt,
+    entries,
+  }
+  try {
+    const prevSerialized = prevState ? JSON.stringify(prevState) : ''
+    const nextSerialized = JSON.stringify(nextState)
+    if (prevSerialized !== nextSerialized) atomicWrite(stateFile, `${JSON.stringify(nextState, null, 2)}\n`)
+  } catch { /* state is best-effort */ }
+  const globalCount = entryList.filter((entry) => entry.scope === 'global').length
+  const projectCount = entryList.length - globalCount
+  const ok = !writeResult.error
+  const text = [
+    ok
+      ? `已${writeResult.changed ? '更新' : '检查'}工作区规则：${rulesFile}`
+      : `工作区规则写入失败：${writeResult.error}`,
+    `工作区：${project.display || project.title || project.slug}${project.workspaceId ? `（ID：${project.workspaceId}）` : ''}`,
+    `条目：全局 ${globalCount} 条 + 项目 ${projectCount} 条 = ${entryList.length} 条`,
+    `本次变更：新增 ${added.length}、更新 ${updated.length}、删除 ${removed.length}、未变 ${unchanged}`,
+    `状态文件：${stateFile}`,
+    '说明：工作区规则为强制规则索引，只保存索引、主题与触发词；命中后必须按索引读取对应记忆正文后执行。',
+  ].join('\n')
+  return {
+    ok,
+    skipped: false,
+    error: writeResult.error,
+    project: project.slug,
+    projectTitle: project.title,
+    workspaceId: project.workspaceId ?? null,
+    mainDirectory: project.mainDirectory ?? null,
+    rulesFile,
+    stateFile,
+    fileChanged: Boolean(writeResult.changed),
+    entriesChanged,
+    added,
+    updated,
+    removed,
+    unchanged,
+    totalGlobal: globalCount,
+    totalProject: projectCount,
+    total: entryList.length,
+    generatedAt,
+    entries: entryList,
+    text,
+  }
+}
+
+function describeWorkspaceRules(project, config) {
+  const cfg = cfgOf(config)
+  if (cfg.workspaceRules === false) return { ok: false, skipped: true, reason: 'disabled', text: '工作区规则已禁用（workspaceRules=false）。' }
+  if (!project) return { ok: false, skipped: true, reason: 'no_project', text: '当前会话未关联工作区/项目。' }
+  const roots = resolveRoots(cfg)
+  const { rulesFile, stateFile } = workspaceRulesFiles(project, roots)
+  const state = readWorkspaceState(stateFile)
+  const entries = state && isObject(state.entries) ? Object.values(state.entries) : []
+  const globalCount = entries.filter((entry) => entry.scope === 'global').length
+  const projectCount = entries.length - globalCount
+  let fileExists = false
+  try {
+    fileExists = fs.existsSync(rulesFile)
+  } catch { fileExists = false }
+  const text = [
+    `工作区规则文件：${rulesFile}`,
+    `工作区：${project.display || project.title || project.slug}${project.workspaceId ? `（ID：${project.workspaceId}）` : ''}`,
+    `文件存在：${fileExists ? '是' : '否'}`,
+    `条目：全局 ${globalCount} 条 + 项目 ${projectCount} 条 = ${entries.length} 条`,
+    `最近生成：${typeof state?.generatedAt === 'string' ? state.generatedAt : '（尚未生成）'}`,
+    '如需立即同步新增/变更的记忆条目，请执行 memory_workspace_rules(action="sync")。',
+  ].join('\n')
+  return {
+    ok: true,
+    skipped: false,
+    project: project.slug,
+    projectTitle: project.title,
+    workspaceId: project.workspaceId ?? null,
+    mainDirectory: project.mainDirectory ?? null,
+    rulesFile,
+    stateFile,
+    fileExists,
+    totalGlobal: globalCount,
+    totalProject: projectCount,
+    total: entries.length,
+    generatedAt: typeof state?.generatedAt === 'string' ? state.generatedAt : null,
+    entries,
+    text,
+  }
+}
+
+function maybeSyncCurrentWorkspace(ctx, config, session, options = {}) {
+  const cfg = cfgOf(config)
+  if (cfg.workspaceRules === false) return null
+  const roots = resolveRoots(cfg)
+  const project = resolveCurrentProject(ctx, session, roots)
+  if (!project) return null
+  try {
+    return syncWorkspaceRulesForProject(ctx, cfg, project, options)
+  } catch (error) {
+    return { ok: false, skipped: true, reason: 'error', error: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+/** 设置 autoSync=true 时：记忆写入/删除后自动同步当前工作区规则；关闭时返回 null 不做任何同步。 */
+function autoSyncAfterMutation(ctx, config, session) {
+  const cfg = cfgOf(config)
+  if (cfg.autoSync !== true || cfg.workspaceRules === false) return null
+  try {
+    return maybeSyncCurrentWorkspace(ctx, cfg, session, { force: true })
+  } catch (error) {
+    return { ok: false, skipped: false, reason: 'error', error: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+function autoSyncText(synced) {
+  if (!synced) return ''
+  if (synced.ok) return `自动同步：已更新工作区规则 ${synced.rulesFile}（新增 ${synced.added?.length ?? 0}、更新 ${synced.updated?.length ?? 0}、删除 ${synced.removed?.length ?? 0}）`
+  if (synced.skipped) {
+    const reason = synced.reason === 'disabled' ? '工作区规则已禁用' : synced.reason === 'no_project' ? '当前会话未关联项目' : (synced.error || synced.reason || '跳过')
+    return `自动同步：未更新工作区规则（${reason}）`
+  }
+  return `自动同步：工作区规则更新失败（${synced.error || synced.reason || '未知错误'}）`
+}
+
+function messageText(message) {
+  if (typeof message === 'string') return message
+  if (!isObject(message)) return ''
+  const content = message.content ?? message.text ?? message.parts ?? message.message?.content ?? message.body
+  if (typeof content === 'string') return content
+  if (Array.isArray(content)) {
+    return content.map((part) => {
+      if (typeof part === 'string') return part
+      if (isObject(part)) return typeof part.text === 'string' ? part.text : (typeof part.content === 'string' ? part.content : '')
+      return ''
+    }).join('\n')
+  }
+  return ''
+}
+
+function detectWorkspaceRulesTrigger(messages) {
+  if (!Array.isArray(messages)) return false
+  for (const message of messages) {
+    if (typeof message?.role === 'string' && message.role !== 'user') continue
+    if (WORKSPACE_RULES_TRIGGER_RE.test(messageText(message))) return true
+  }
+  return false
+}
+
+function makeWorkspaceRulesTool(ctx, config) {
+  return {
+    name: 'memory_workspace_rules',
+    description: '更新或查看当前会话所属工作区的工作区规则（写入工作区规则独立目录下按工作区 ID 分文件夹存放的规则文件：记忆根目录/workspace-rules/<工作区ID>/rules.md，不放在项目记忆目录；只保存全局记忆与本工作区项目记忆的索引、主题和触发词，规则强制执行；按工作区 ID 隔离，不会写入或读取其他工作区的规则，也不改动工作区 AGENTS.md）。用户说「更新工作区规则」「刷新工作区规则」「同步工作区规则」时调用 action=sync；action=status 只查看状态不写入。',
+    parameters: {
+      type: 'object',
+      additionalProperties: true,
+      properties: {
+        action: { type: 'string', enum: ['sync', 'status'], description: '默认 sync：立即提取新增/变更/删除的记忆条目并更新工作区规则；status：只查看当前状态' },
+        refresh: { type: 'boolean', description: '仅 action=sync 有效：true 时重新整理所有条目的主题与触发词（默认只处理新增/变更的条目）' },
+      },
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_args, value) {
+        return [{ type: 'text', text: String(value?.text ?? '') }]
+      },
+    },
+    isConcurrencySafe() { return false },
+    async execute(args, exec) {
+      const cfg = cfgOf(config)
+      const action = isObject(args) && args.action === 'status' ? 'status' : 'sync'
+      const session = exec?.agent?.session
+      const roots = resolveRoots(cfg)
+      const project = resolveCurrentProject(ctx, session, roots)
+      if (!project) throw new Error('当前会话未关联 DSH 项目/工作区，无法维护工作区规则')
+      if (action === 'status') {
+        return describeWorkspaceRules(project, cfg)
+      }
+      const result = syncWorkspaceRulesForProject(ctx, cfg, project, { refresh: isObject(args) && args.refresh === true })
+      return result
+    },
+  }
+}
+
 function buildPromptText(ctx, config, context) {
   const cfg = cfgOf(config)
   if (cfg.inject === false) return ''
@@ -646,10 +1306,11 @@ function buildPromptText(ctx, config, context) {
     '1. 需要查看某条记忆正文：调用 `memory_read`（`name` 传索引中的文件名或条目名，`scope` 可传 auto/global/project；可分段 offset/limit），或直接用 `read` 工具读索引给出的绝对路径。不要假装读过尚未读取的正文。',
     '2. 需要查找记忆：调用 `memory_search`（必填 query；scope 默认 auto = 全局 + 当前项目；可显式传 global 或 project）。',
     '3. 写入/更新记忆：仅在用户明确说“记住/写入记忆/记下来”或既定工作流要求归档时调用 `memory_write`，不要擅自写入。`scope=global` 的条目必须去项目化（不含具体项目名、路径、IP、账号、Bug 号、专属字段等）；项目专属事实写 `scope=project`。凭据、token、密码、密钥不得写入记忆或报告。',
-    '4. 冲突优先级：用户当轮最新指令 > 工作区 AGENTS.md 中的硬规则 > 项目记忆 > 全局记忆；与用户最新指令冲突时以用户为准，并按需更新记忆。',
+    '4. 冲突优先级：用户当轮最新指令 > 工作区规则（AGENTS.md 硬规则 + 工作区规则索引）> 项目记忆 > 全局记忆；工作区规则为强制遵守项，命中触发词/主题必须读取对应记忆正文并执行；与用户最新指令冲突时以用户为准，并按需更新记忆。',
     '5. 用户说“新会话载入 / 加载数据 / 载入数据”时：索引已自动注入，简短回执已加载的全局（和当前项目）索引，并说明需要哪条正文时会用 memory_read 读取；索引已读 ≠ 条目正文已读。不要要求用户再手动触发加载索引。',
     '6. `scope=project` 的读写只作用于当前会话所属的 DSH 项目（工作区）的独立记忆；不同 DSH 项目即使目录相同也彼此隔离，子代理继承父会话的项目。当前会话未关联项目且没有项目记忆目录时只有全局记忆可用；不要读取或写入其他项目的项目记忆。',
     '7. 删除记忆：仅在用户明确要求遗忘/删除某条记忆时调用 `memory_forget`（会删除条目文件并从索引移除链接）。',
+    '8. 工作区规则由本插件按工作区独立维护（工作区规则单独存放于工作区规则目录，每个工作区一个独立文件夹，按工作区 ID 隔离、不同工作区遵守内容不同，不放在项目记忆目录，不改动 AGENTS.md），只包含全局记忆与本工作区项目记忆的索引、主题和触发词；**工作区规则为强制执行**：命中触发词或主题时必须按索引实际读取对应记忆正文并执行，不得只凭摘要行动。新会话创建、每轮提示组装、写入/删除记忆和后台定时都不会自动刷新规则文件；仅当用户明确要求「更新/刷新/同步工作区规则」时，调用 `memory_workspace_rules`（action=sync）主动同步。',
     '',
   ]
   lines.push('## 全局记忆索引')
@@ -672,6 +1333,22 @@ function buildPromptText(ctx, config, context) {
   } else {
     lines.push('## 当前项目记忆索引')
     lines.push('（当前会话既未关联 DSH 项目也没有工作区目录；本会话只注入全局记忆索引。）')
+  }
+  if (project) {
+    const { rulesFile } = workspaceRulesFiles(project, roots)
+    const rulesMaxChars = Number.isFinite(cfg.workspaceRulesMaxChars) && cfg.workspaceRulesMaxChars > 0
+      ? Math.min(Math.floor(cfg.workspaceRulesMaxChars), 200000)
+      : 30000
+    const rulesText = cfg.workspaceRules === false ? { exists: false, text: '' } : readIndexForPrompt(rulesFile, rulesMaxChars)
+    lines.push('')
+    lines.push('## 当前工作区规则（强制执行）')
+    lines.push(`路径：${rulesFile}`)
+    lines.push('本工作区规则按当前工作区独立维护（不同工作区互不干扰），命中触发词或主题必须按索引读取全局/本项目记忆正文并严格执行。')
+    if (rulesText.exists) {
+      lines.push(rulesText.text)
+    } else {
+      lines.push('（当前工作区尚未生成工作区规则；可调用 memory_workspace_rules(action="sync") 生成。）')
+    }
   }
   return `${lines.join('\n')}\n`
 }
@@ -803,6 +1480,7 @@ function makeWriteTool(ctx, config) {
         title: { type: 'string', description: '（可选）写入索引时显示的标题；更新已有索引项时保留原标题' },
         description: { type: 'string', description: '一句话描述（写入 frontmatter description 与索引摘要）；新建时省略则使用 name' },
         type: { type: 'string', enum: ['user', 'feedback', 'project', 'reference'], description: '记忆类型，默认 global=reference、project=project（或沿用已有条目的类型）' },
+        triggers: { type: 'array', items: { type: 'string' }, description: '（可选）该条目的触发词列表：只用专用词/组合词，避免“测试/数据/规则/更新”等常规易混词；写入 frontmatter triggers，优先用于工作区规则索引' },
         content: { type: 'string', description: '条目 Markdown 正文（不含 frontmatter；如带 frontmatter 会被解析并剥离）。新建必填；更新时省略则保留原正文' },
       },
       required: ['scope', 'name'],
@@ -828,13 +1506,13 @@ function makeWriteTool(ctx, config) {
       const filePath = path.join(target.dir, fileName)
       const existed = fs.existsSync(filePath)
       const existing = existed ? readEntryObject(filePath, scope, fileName) : null
-      const existingFm = existing ? parseFrontmatter(existing.raw) : { has: false, body: '', name: '', description: '', type: '' }
-      let incomingFm = { has: false, body: '', description: '', type: '' }
+      const existingFm = existing ? parseFrontmatter(existing.raw) : { has: false, body: '', name: '', description: '', type: '', triggers: [] }
+      let incomingFm = { has: false, body: '', description: '', type: '', triggers: [] }
       const hasContent = typeof args.content === 'string'
       if (hasContent) {
         const parsed = parseFrontmatter(args.content)
         if (parsed.has) incomingFm = parsed
-        else incomingFm = { has: false, body: args.content, description: '', type: '' }
+        else incomingFm = { has: false, body: args.content, description: '', type: '', triggers: [] }
       }
       if (!existed && !hasContent) throw new Error('新建记忆时 content 不能为空')
       if (!existed && hasContent && incomingFm.body.trim() === '') throw new Error('content 正文不能为空')
@@ -846,17 +1524,24 @@ function makeWriteTool(ctx, config) {
         : (incomingFm.type || existingFm.type || (scope === 'global' ? 'reference' : 'project'))
       if (!MEMORY_TYPES.has(typeCandidate)) throw new Error(`type 必须是 ${[...MEMORY_TYPES].join('/')} 之一`)
       const body = hasContent ? incomingFm.body : existingFm.body
-      const frontmatter = buildFrontmatter(entryName, description, typeCandidate, body)
+      const incomingTriggers = normalizeTriggerList(args.triggers)
+      const triggers = incomingTriggers !== null
+        ? incomingTriggers
+        : ((incomingFm.triggers && incomingFm.triggers.length > 0) ? normalizeTriggerList(incomingFm.triggers) : normalizeTriggerList(existingFm.triggers || [])) || []
+      const frontmatter = buildFrontmatter(entryName, description, typeCandidate, body, triggers)
       atomicWrite(filePath, frontmatter)
       const title = typeof args.title === 'string' && args.title.trim() !== '' ? args.title.trim() : undefined
       const indexResult = updateIndex(target.index, scope, fileName, title || existingFm.title || entryName, description, 'upsert')
+      const synced = autoSyncAfterMutation(ctx, config, exec?.agent?.session)
       const text = [
         `已${existed ? '更新' : '写入'}${scope === 'global' ? '全局' : '项目'}记忆：${fileName}`,
         `路径：${filePath}`,
         `类型：${typeCandidate}`,
         `描述：${singleLine(description) || '（无）'}`,
+        triggers.length > 0 ? `触发词：${triggers.join('、')}` : '',
         `索引：${indexResult.changed ? `已更新 ${target.index}` : '无需变更'}`,
         scope === 'project' && project ? `项目：${project.display || project.title || project.slug}` : '',
+        autoSyncText(synced),
       ].filter(Boolean).join('\n')
       return {
         ok: true,
@@ -870,8 +1555,12 @@ function makeWriteTool(ctx, config) {
         updated: existed,
         type: typeCandidate,
         description: singleLine(description),
+        triggers,
         indexChanged: indexResult.changed,
         index: target.index,
+        autoSynced: Boolean(synced && synced.ok && !synced.skipped),
+        autoSyncText: autoSyncText(synced) || null,
+        rulesFile: synced?.rulesFile ?? null,
         text,
       }
     },
@@ -920,30 +1609,732 @@ function makeForgetTool(ctx, config) {
       if (!match) throw new Error(`未找到要删除的记忆条目 "${inputName}"（scope=${scope}）`)
       fs.unlinkSync(match.path)
       const indexResult = updateIndex(target.index, scope, match.file, '', '', 'remove')
+      const synced = autoSyncAfterMutation(ctx, config, exec?.agent?.session)
       const text = [
         `已删除${scope === 'global' ? '全局' : '项目'}记忆：${match.file}`,
         `路径：${match.path}`,
         `索引：${indexResult.changed ? `已从 ${target.index} 移除链接` : '索引中原本无链接'}`,
         project && scope === 'project' ? `项目：${project.display || project.title || project.slug}` : '',
+        autoSyncText(synced),
       ].filter(Boolean).join('\n')
-      return { ok: true, scope, project: project ? project.slug : null, projectTitle: project ? project.title : null, file: match.file, path: match.path, removed: true, indexChanged: indexResult.changed, text }
+      return {
+        ok: true,
+        scope,
+        project: project ? project.slug : null,
+        projectTitle: project ? project.title : null,
+        file: match.file,
+        path: match.path,
+        removed: true,
+        indexChanged: indexResult.changed,
+        autoSynced: Boolean(synced && synced.ok && !synced.skipped),
+        autoSyncText: autoSyncText(synced) || null,
+        rulesFile: synced?.rulesFile ?? null,
+        text,
+      }
     },
   }
 }
 
+// ───────────────────────── 记忆管理界面：宿主服务（overview / file / settings.save）─────────────────────────
+
+const FILE_READ_MAX_CHARS = 500000
+
+function okResult(value) { return { ok: true, value } }
+function failResult(code, message, details) {
+  return { ok: false, error: { code, message, ...(details ? { details } : {}) } }
+}
+
+function isInsideDir(child, parent) {
+  const relative = path.relative(path.resolve(parent), path.resolve(child))
+  return relative !== '' && !relative.startsWith('..') && !path.isAbsolute(relative)
+}
+
+function publicEntry(entry) {
+  return {
+    file: entry.file,
+    name: entry.name,
+    title: entry.title,
+    description: entry.description,
+    type: entry.type,
+    triggers: entry.triggers,
+    path: entry.path,
+    size: entry.size,
+    mtimeMs: entry.mtimeMs,
+  }
+}
+
+function readProjectMetadata(dir) {
+  try {
+    const file = path.join(dir, 'project.json')
+    if (!fs.existsSync(file)) return null
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''))
+    return isObject(parsed) ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+function scanProjectDirs(roots) {
+  if (!fs.existsSync(roots.projectsDir)) return []
+  let dirs = []
+  try {
+    dirs = fs.readdirSync(roots.projectsDir, { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => entry.name)
+  } catch {
+    return []
+  }
+  const projects = dirs.map((slug) => {
+    const dir = path.join(roots.projectsDir, slug)
+    const meta = readProjectMetadata(dir)
+    const workspaceId = typeof meta?.id === 'string' && meta.id !== '' ? meta.id : (slug.startsWith('cwd-') ? null : slug)
+    const title = typeof meta?.title === 'string' && meta.title.trim() !== '' ? singleLine(meta.title) : slug
+    const indexFile = path.join(dir, 'MEMORY.md')
+    return {
+      slug,
+      kind: workspaceId ? 'workspace' : 'legacy',
+      workspaceId,
+      title,
+      display: title,
+      mainDirectory: typeof meta?.mainDirectory === 'string' ? meta.mainDirectory : null,
+      dir,
+      indexFile,
+      indexExists: fs.existsSync(indexFile),
+      entries: listEntries(dir, 'project').map(publicEntry),
+    }
+  })
+  projects.sort((a, b) => a.title.localeCompare(b.title) || a.slug.localeCompare(b.slug))
+  return projects
+}
+
+function scanRuleDirs(roots) {
+  if (!fs.existsSync(roots.workspaceRulesDir)) return []
+  let dirs = []
+  try {
+    dirs = fs.readdirSync(roots.workspaceRulesDir, { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => entry.name)
+  } catch {
+    return []
+  }
+  const rules = dirs.map((folder) => {
+    const dir = path.join(roots.workspaceRulesDir, folder)
+    const rulesFile = path.join(dir, WORKSPACE_RULES_MD)
+    const stateFile = path.join(dir, WORKSPACE_RULES_STATE_FILE)
+    const state = readWorkspaceState(stateFile)
+    const entries = isObject(state?.entries) ? Object.values(state.entries) : []
+    const globalCount = entries.filter((entry) => entry?.scope === 'global').length
+    const projectCount = entries.length - globalCount
+    const workspaceId = typeof state?.workspaceId === 'string' && state.workspaceId !== ''
+      ? state.workspaceId
+      : (folder.startsWith('cwd-') ? null : folder)
+    return {
+      folder,
+      workspaceId,
+      workspaceSlug: typeof state?.workspaceSlug === 'string' && state.workspaceSlug !== '' ? state.workspaceSlug : folder,
+      title: typeof state?.title === 'string' && state.title.trim() !== '' ? singleLine(state.title) : folder,
+      mainDirectory: typeof state?.mainDirectory === 'string' ? state.mainDirectory : null,
+      dir,
+      rulesFile,
+      stateFile,
+      rulesExists: fs.readdirSync(dir).includes(WORKSPACE_RULES_MD),
+      stateExists: fs.readdirSync(dir).includes(WORKSPACE_RULES_STATE_FILE),
+      generatedAt: typeof state?.generatedAt === 'string' ? state.generatedAt : null,
+      totalGlobal: globalCount,
+      totalProject: projectCount,
+      total: entries.length,
+    }
+  })
+  rules.sort((a, b) => a.title.localeCompare(b.title) || a.folder.localeCompare(b.folder))
+  return rules
+}
+
+function buildOverview(config, meta = {}) {
+  const roots = resolveRoots(config)
+  const globalIndexFile = path.join(roots.globalDir, 'MEMORY.md')
+  return {
+    settings: publicSettings(config),
+    defaults: { ...SETTINGS_DEFAULTS },
+    settingsFile: meta.settingsFile ?? null,
+    settingsLoadError: meta.loadError ?? null,
+    roots,
+    global: {
+      dir: roots.globalDir,
+      indexFile: globalIndexFile,
+      indexExists: fs.existsSync(globalIndexFile),
+      entries: listEntries(roots.globalDir, 'global').map(publicEntry),
+    },
+    projects: scanProjectDirs(roots),
+    rules: scanRuleDirs(roots),
+  }
+}
+
+function readMemoryFile(config, payload = {}) {
+  const roots = resolveRoots(config)
+  const kind = typeof payload?.kind === 'string' ? payload.kind : ''
+  let filePath = ''
+  let file = ''
+  let display = ''
+  if (kind === 'global-index') {
+    filePath = path.join(roots.globalDir, 'MEMORY.md')
+    file = 'MEMORY.md'
+    display = '全局记忆索引'
+  } else if (kind === 'global-entry') {
+    const name = typeof payload?.file === 'string' ? payload.file : ''
+    if (!/^[^\\/]+\.md$/i.test(name) || name.toLowerCase() === 'memory.md') throw new Error('非法的记忆文件名')
+    filePath = path.join(roots.globalDir, name)
+    file = name
+    display = name
+  } else if (kind === 'project-index' || kind === 'project-entry') {
+    const slug = typeof payload?.slug === 'string' ? payload.slug : ''
+    const projectDirs = new Set(scanProjectDirs(roots).map((project) => project.slug))
+    if (!projectDirs.has(slug)) throw new Error('未找到该项目记忆目录')
+    const projectDir = path.join(roots.projectsDir, slug)
+    if (!isInsideDir(projectDir, roots.projectsDir)) throw new Error('非法的项目目录')
+    if (kind === 'project-index') {
+      filePath = path.join(projectDir, 'MEMORY.md')
+      file = 'MEMORY.md'
+      display = '项目记忆索引'
+    } else {
+      const name = typeof payload?.file === 'string' ? payload.file : ''
+      if (!/^[^\\/]+\.md$/i.test(name) || name.toLowerCase() === 'memory.md') throw new Error('非法的记忆文件名')
+      filePath = path.join(projectDir, name)
+      file = name
+      display = name
+    }
+  } else if (kind === 'rules-file') {
+    const folder = typeof payload?.folder === 'string' ? payload.folder : ''
+    const ruleDirs = new Set(scanRuleDirs(roots).map((rule) => rule.folder))
+    if (!ruleDirs.has(folder)) throw new Error('未找到该工作区规则目录')
+    const name = typeof payload?.file === 'string' ? payload.file : ''
+    if (name !== WORKSPACE_RULES_MD && name !== WORKSPACE_RULES_STATE_FILE) throw new Error('仅支持读取 rules.md 或 state.json')
+    filePath = path.join(roots.workspaceRulesDir, folder, name)
+    if (!isInsideDir(filePath, path.join(roots.workspaceRulesDir, folder))) throw new Error('非法的规则文件路径')
+    file = name
+    display = name
+  } else {
+    throw new Error('未知的文件类型')
+  }
+  if (!fs.existsSync(filePath)) throw new Error(`文件不存在：${display}`)
+  const stat = fs.statSync(filePath)
+  if (!stat.isFile()) throw new Error('目标不是文件')
+  const raw = fs.readFileSync(filePath, 'utf8')
+  const truncated = raw.length > FILE_READ_MAX_CHARS
+  return {
+    kind,
+    file,
+    display,
+    path: filePath,
+    size: stat.size,
+    mtimeMs: stat.mtimeMs,
+    truncated,
+    content: truncated ? `${raw.slice(0, FILE_READ_MAX_CHARS)}\n…（文件内容过长，已截断）` : raw,
+  }
+}
+
+function saveMemorySettings(liveConfig, state, payload = {}) {
+  if (!isObject(payload?.settings)) throw new Error('缺少 settings')
+  const decision = payload?.decision
+  if (decision !== undefined && decision !== 'migrate' && decision !== 'keep') {
+    throw new Error('decision 只能是 migrate 或 keep')
+  }
+  const { settings: normalized } = validateSettingsPatch(payload.settings, liveConfig)
+  const mergedSaved = { ...(state.savedSettings || {}), ...normalized }
+  const candidateConfig = buildEffectiveConfig(state.baseConfig, mergedSaved)
+  const oldRoots = resolveRoots(liveConfig)
+  const newRoots = resolveRoots(candidateConfig)
+  const plan = planMigration(oldRoots, newRoots)
+  const meta = () => ({ settingsFile: state.settingsFile, loadError: null })
+
+  if (plan.required && decision === undefined) {
+    return {
+      saved: false,
+      needsDecision: true,
+      canMigrate: plan.canMigrate,
+      plan,
+      settings: publicSettings(candidateConfig),
+      roots: newRoots,
+    }
+  }
+  if (plan.required && decision === 'migrate' && !plan.canMigrate) {
+    const conflictText = plan.items
+      .filter((item) => !item.canMigrate)
+      .map((item) => `${item.label}（冲突 ${item.conflicts.length} 项：${item.conflicts.slice(0, 3).join('、')}）`)
+      .join('；')
+    throw new Error(`目标目录存在冲突，无法自动迁移：${conflictText}。请选择“仅切换，不迁移”或更换目标路径。`)
+  }
+
+  let migrated = null
+  if (plan.required && decision === 'migrate') {
+    copyMigrationItems(plan.items)
+  }
+  writeSavedSettings(state.settingsFile, mergedSaved)
+  for (const key of MANAGED_SETTINGS_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(mergedSaved, key)) liveConfig[key] = mergedSaved[key]
+    else if (Object.prototype.hasOwnProperty.call(state.baseConfig, key)) liveConfig[key] = state.baseConfig[key]
+    else delete liveConfig[key]
+  }
+  state.savedSettings = mergedSaved
+  let warning = null
+  if (plan.required && decision === 'migrate') {
+    try {
+      removeMigratedOldDirs(plan.items)
+    } catch (error) {
+      warning = `新目录已迁移并校验通过，但旧目录清理失败：${error instanceof Error ? error.message : String(error)}`
+    }
+    migrated = {
+      items: plan.items.map((item) => ({ key: item.key, label: item.label, from: item.from, to: item.to, fileCount: item.fileCount, copyCount: item.copyCount })),
+      warning,
+    }
+  }
+  return {
+    saved: true,
+    needsDecision: false,
+    settings: publicSettings(liveConfig),
+    roots: newRoots,
+    migrated,
+    overview: buildOverview(liveConfig, meta()),
+  }
+}
+
+// ───────────────────────── 记忆导入 / 复制 / 同步 ─────────────────────────
+
+const IMPORT_MAX_FILES = 300
+const IMPORT_MAX_FILE_BYTES = 4 * 1024 * 1024
+
+function countImportableMdFiles(dir) {
+  try {
+    return fs.readdirSync(dir, { withFileTypes: true })
+      .filter((entry) => entry.isFile() && /\.md$/i.test(entry.name) && entry.name.toLowerCase() !== 'memory.md')
+      .length
+  } catch {
+    return 0
+  }
+}
+
+function detectImportSources() {
+  const sources = []
+  const seen = new Set()
+  const home = os.homedir()
+  const qoderHome = path.join(home, '.qoder-cn')
+  const add = (kind, label, dir, extra = {}) => {
+    try {
+      if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) return
+      const resolved = path.resolve(dir)
+      const key = resolved.toLowerCase()
+      if (seen.has(key)) return
+      seen.add(key)
+      sources.push({
+        id: `${kind}:${resolved}`,
+        kind,
+        label,
+        dir: resolved,
+        fileCount: countImportableMdFiles(resolved),
+        indexExists: fs.existsSync(path.join(resolved, 'MEMORY.md')),
+        ...extra,
+      })
+    } catch { /* ignore inaccessible source */ }
+  }
+  add('global', 'Qoder · 全局记忆', path.join(qoderHome, 'memory'), { provider: 'qoder' })
+  const scanChildDirs = (parent) => {
+    try {
+      if (!fs.existsSync(parent)) return []
+      return fs.readdirSync(parent, { withFileTypes: true })
+        .filter((entry) => entry.isDirectory())
+        .map((entry) => entry.name)
+        .sort((a, b) => a.localeCompare(b))
+    } catch {
+      return []
+    }
+  }
+  for (const slug of scanChildDirs(path.join(qoderHome, 'projects'))) {
+    add('project', `Qoder · 项目记忆 · ${slug}`, path.join(qoderHome, 'projects', slug, 'memory'), { provider: 'qoder', sourceSlug: slug })
+  }
+  for (const folder of scanChildDirs(path.join(qoderHome, 'workspace'))) {
+    add('workspace', `Qoder · 工作区记忆 · ${folder}`, path.join(qoderHome, 'workspace', folder, 'memory'), { provider: 'qoder', sourceSlug: folder })
+  }
+  return { sources, qoderHome: fs.existsSync(qoderHome) ? qoderHome : null }
+}
+
+function parseSourceIndex(sourceDir) {
+  const map = new Map()
+  try {
+    const indexFile = path.join(sourceDir, 'MEMORY.md')
+    if (!fs.existsSync(indexFile)) return map
+    const text = fs.readFileSync(indexFile, 'utf8').replace(/^\uFEFF/, '')
+    for (const line of text.split(/\r?\n/)) {
+      const match = /^-\s+\[([^\]]*)\]\(([^)]+)\)\s*(?:[—–-]\s*(.*))?$/.exec(line)
+      if (!match) continue
+      const target = normalizeLinkTarget(match[2])
+      if (!target) continue
+      map.set(target.toLowerCase(), { title: singleLine(match[1]), description: singleLine(match[3] || '') })
+    }
+  } catch { /* index is optional */ }
+  return map
+}
+
+function deriveImportDescription(body) {
+  const candidates = []
+  for (const rawLine of String(body ?? '').split(/\r?\n/)) {
+    let line = rawLine.trim()
+    if (line === '' || /^#{1,6}\s/.test(line) || /^>/.test(line) || /^```/.test(line) || /^\|/.test(line) || /^---/.test(line)) continue
+    const isList = /^[-*+]\s/.test(line) || /^\d+[.)、]\s/.test(line)
+    line = line.replace(/^[-*+]\s+/, '').replace(/^\d+[.)、]\s+/, '').replace(/\*\*|__|`/g, '').replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    line = singleLine(line)
+    if (line === '') continue
+    if (!isList) return truncate(line, 160)
+    candidates.push(truncate(line, 160))
+  }
+  return candidates[0] || ''
+}
+
+function scanImportSource(sourceDirRaw) {
+  const rawDir = String(sourceDirRaw ?? '').trim()
+  if (rawDir === '') throw new Error('缺少来源目录')
+  const dir = path.resolve(rawDir)
+  if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) throw new Error('来源目录不存在或不是目录')
+  const indexEntries = parseSourceIndex(dir)
+  let entries = []
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true })
+      .filter((entry) => entry.isFile() && /\.md$/i.test(entry.name) && entry.name.toLowerCase() !== 'memory.md')
+      .sort((a, b) => a.name.localeCompare(b.name))
+  } catch (error) {
+    throw new Error(`无法读取来源目录：${error instanceof Error ? error.message : String(error)}`)
+  }
+  if (entries.length > IMPORT_MAX_FILES) throw new Error(`来源目录文件过多（${entries.length} 个），最多支持 ${IMPORT_MAX_FILES} 个 .md 文件`)
+  const files = []
+  let totalBytes = 0
+  for (const entry of entries) {
+    const filePath = path.join(dir, entry.name)
+    let stat
+    try { stat = fs.statSync(filePath) } catch { continue }
+    if (stat.size > IMPORT_MAX_FILE_BYTES) throw new Error(`文件过大（超过 4MB）：${entry.name}`)
+    totalBytes += stat.size
+    let parsed = { has: false, name: '', description: '', type: '', triggers: [], body: '', title: '' }
+    try { parsed = parseFrontmatter(fs.readFileSync(filePath, 'utf8')) } catch { /* unreadable file still listed */ }
+    const indexed = indexEntries.get(entry.name.toLowerCase()) || {}
+    const stem = entry.name.replace(/\.md$/i, '')
+    const title = singleLine(indexed.title || parsed.title || parsed.name || stem) || stem
+    const description = singleLine(indexed.description || parsed.description || deriveImportDescription(parsed.body))
+    const triggers = normalizeTriggerList([...(parsed.triggers || []), ...parseBodyTriggers(parsed.body)]) || []
+    files.push({
+      file: entry.name,
+      title,
+      description,
+      type: MEMORY_TYPES.has(parsed.type) ? parsed.type : '',
+      hasFrontmatter: parsed.has,
+      triggers,
+      size: stat.size,
+      mtimeMs: stat.mtimeMs,
+    })
+  }
+  return {
+    dir,
+    fileCount: files.length,
+    totalBytes,
+    indexExists: fs.existsSync(path.join(dir, 'MEMORY.md')),
+    files,
+  }
+}
+
+function pathVariantsOf(targetPath) {
+  const abs = path.resolve(targetPath)
+  const variants = new Set([abs])
+  const forward = abs.replace(/\\/g, '/')
+  variants.add(forward)
+  variants.add(forward.replace(/\//g, '\\\\'))
+  return [...variants].sort((a, b) => b.length - a.length)
+}
+
+function addImportReplacement(pairs, seen, from, to) {
+  if (!from || !to) return
+  const fromResolved = path.resolve(from)
+  const toResolved = path.resolve(to)
+  if (fromResolved.toLowerCase() === toResolved.toLowerCase()) return
+  for (const variant of pathVariantsOf(fromResolved)) {
+    const key = variant.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    const usesForward = variant.includes('/') && !variant.includes('\\')
+    pairs.push({ from: variant, to: usesForward ? toResolved.replace(/\\/g, '/') : toResolved })
+  }
+}
+
+function buildImportReplacements(sourceDir, target, roots) {
+  const pairs = []
+  const seen = new Set()
+  addImportReplacement(pairs, seen, sourceDir, target.dir)
+  const qoderHome = path.join(os.homedir(), '.qoder-cn')
+  if (fs.existsSync(qoderHome)) {
+    addImportReplacement(pairs, seen, path.join(qoderHome, 'memory'), roots.globalDir)
+    const projectsDir = path.join(qoderHome, 'projects')
+    if (fs.existsSync(projectsDir)) {
+      let slugs = []
+      try { slugs = fs.readdirSync(projectsDir, { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => entry.name) } catch { slugs = [] }
+      for (const slug of slugs) {
+        const sourceMemoryDir = path.join(projectsDir, slug, 'memory')
+        const dshDir = path.join(roots.projectsDir, slug)
+        if (fs.existsSync(sourceMemoryDir) && fs.existsSync(dshDir)) addImportReplacement(pairs, seen, sourceMemoryDir, dshDir)
+      }
+    }
+  }
+  return pairs
+}
+
+function adaptImportContent(raw, file, scope, indexed, replacements) {
+  const parsed = parseFrontmatter(raw)
+  let body = parsed.body
+  for (const pair of replacements) {
+    if (pair.from) body = body.split(pair.from).join(pair.to)
+  }
+  body = body.replace(/\r\n/g, '\n').replace(/^\uFEFF/, '').replace(/^\n+/, '').replace(/\s+$/, '')
+  const stem = file.replace(/\.md$/i, '')
+  let description = singleLine(indexed?.description || parsed.description || deriveImportDescription(body) || stem)
+  for (const pair of replacements) {
+    if (pair.from) description = description.split(pair.from).join(pair.to)
+  }
+  const type = MEMORY_TYPES.has(parsed.type) ? parsed.type : (scope === 'global' ? 'reference' : 'project')
+  const triggers = normalizeTriggerList([...(parsed.triggers || []), ...parseBodyTriggers(body)]) || []
+  const title = singleLine(indexed?.title || parsed.title || parsed.name || stem) || stem
+  return {
+    content: buildFrontmatter(stem, description, type, body, triggers),
+    title,
+    description,
+    type,
+    triggers,
+  }
+}
+
+function resolveImportTarget(roots, payload) {
+  const target = isObject(payload?.target) ? payload.target : {}
+  const scope = target.scope === 'project' ? 'project' : (target.scope === 'global' ? 'global' : '')
+  if (!scope) throw new Error('target.scope 必须是 global 或 project')
+  if (scope === 'global') {
+    return {
+      scope: 'global',
+      slug: null,
+      dir: roots.globalDir,
+      index: path.join(roots.globalDir, 'MEMORY.md'),
+      label: '全局记忆',
+      project: null,
+    }
+  }
+  const slug = String(target.slug ?? '').trim()
+  if (slug === '') throw new Error('缺少目标项目 slug')
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/.test(slug)) throw new Error('目标项目 slug 只能包含字母、数字、点、下划线、短横线，且以字母或数字开头')
+  const dir = path.join(roots.projectsDir, slug)
+  if (!isInsideDir(dir, roots.projectsDir)) throw new Error('非法的目标项目目录')
+  const existing = scanProjectDirs(roots).find((project) => project.slug === slug) || null
+  if (existing) {
+    return {
+      scope: 'project',
+      slug,
+      dir: existing.dir,
+      index: path.join(existing.dir, 'MEMORY.md'),
+      label: `项目记忆 · ${existing.title || slug}`,
+      project: existing,
+    }
+  }
+  if (target.create !== true) throw new Error('目标 DSH 项目不存在；如需新建，请填写项目名称与主目录')
+  const title = singleLine(target.title || slug) || slug
+  const mainDirectory = typeof target.mainDirectory === 'string' && target.mainDirectory.trim() !== ''
+    ? path.resolve(target.mainDirectory.trim())
+    : null
+  const workspaceId = typeof target.workspaceId === 'string' && target.workspaceId.trim() !== ''
+    ? target.workspaceId.trim()
+    : (/^cwd-/.test(slug) ? null : slug)
+  const project = {
+    kind: workspaceId ? 'workspace' : 'legacy',
+    workspaceId,
+    slug,
+    title,
+    display: title,
+    mainDirectory,
+    dir,
+    index: path.join(dir, 'MEMORY.md'),
+  }
+  ensureDir(dir)
+  if (workspaceId) writeProjectMetadata(project)
+  return {
+    scope: 'project',
+    slug,
+    dir,
+    index: path.join(dir, 'MEMORY.md'),
+    label: `项目记忆 · ${title}`,
+    project,
+  }
+}
+
+function refreshRulesAfterImport(liveConfig, roots, target) {
+  try {
+    if (target.scope === 'project' && target.project) {
+      const synced = syncWorkspaceRulesForProject(null, liveConfig, target.project, { refresh: true })
+      return [{ workspace: target.project.title || target.project.slug, rulesFile: synced?.rulesFile ?? null, ok: Boolean(synced?.ok), error: synced?.error || null }]
+    }
+    const projects = scanProjectDirs(roots)
+    const refreshed = []
+    for (const rule of scanRuleDirs(roots)) {
+      const project = projects.find((item) => item.slug === rule.folder)
+      if (!project) continue
+      const synced = syncWorkspaceRulesForProject(null, liveConfig, project, { refresh: true })
+      refreshed.push({ workspace: project.title || project.slug, rulesFile: synced?.rulesFile ?? null, ok: Boolean(synced?.ok), error: synced?.error || null })
+    }
+    return refreshed
+  } catch (error) {
+    return [{ workspace: null, rulesFile: null, ok: false, error: error instanceof Error ? error.message : String(error) }]
+  }
+}
+
+function runMemoryImport(liveConfig, payload = {}) {
+  const roots = resolveRoots(liveConfig)
+  const mode = payload.mode === 'copy' || payload.mode === 'sync' ? payload.mode : 'import'
+  const rawSource = String(payload.sourceDir ?? '').trim()
+  if (rawSource === '') throw new Error('缺少来源目录')
+  const sourceDir = path.resolve(rawSource)
+  const target = resolveImportTarget(roots, payload)
+  if (sourceDir.toLowerCase() === path.resolve(target.dir).toLowerCase()) throw new Error('来源目录与目标目录相同，无需导入')
+  if (isInsideDir(target.dir, sourceDir) || isInsideDir(sourceDir, target.dir)) throw new Error('来源目录与目标目录不能互相包含')
+  const scan = scanImportSource(sourceDir)
+  if (scan.files.length === 0) throw new Error('来源目录中没有可导入的 .md 记忆条目')
+  const requested = Array.isArray(payload.files) ? payload.files.map(String) : []
+  const selected = requested.length > 0 ? scan.files.filter((item) => requested.includes(item.file)) : scan.files
+  if (selected.length === 0) throw new Error('没有选中的可导入记忆文件')
+  const options = isObject(payload.options) ? payload.options : {}
+  const adapt = options.adapt !== false
+  const overwrite = options.overwrite === true || mode === 'sync'
+  const shouldAdapt = mode !== 'copy' && adapt
+  const indexEntries = parseSourceIndex(sourceDir)
+  const replacements = buildImportReplacements(sourceDir, target, roots)
+  ensureDir(target.dir)
+  if (target.scope === 'project' && target.project) writeProjectMetadata(target.project)
+  const results = []
+  const counts = { selected: selected.length, created: 0, updated: 0, unchanged: 0, skipped: 0, failed: 0 }
+  for (const item of selected) {
+    const srcPath = path.join(sourceDir, item.file)
+    const dstPath = path.join(target.dir, item.file)
+    let raw
+    try {
+      raw = fs.readFileSync(srcPath, 'utf8')
+    } catch (error) {
+      counts.failed += 1
+      results.push({ file: item.file, status: 'failed', reason: `读取失败：${error instanceof Error ? error.message : String(error)}` })
+      continue
+    }
+    let desired = raw
+    let title = item.title
+    let description = item.description
+    let type = item.type
+    if (shouldAdapt) {
+      const indexed = indexEntries.get(item.file.toLowerCase()) || { title: item.title, description: item.description }
+      const adapted = adaptImportContent(raw, item.file, target.scope, indexed, replacements)
+      desired = adapted.content
+      title = adapted.title
+      description = adapted.description
+      type = adapted.type
+    } else {
+      const parsed = parseFrontmatter(raw)
+      const stem = item.file.replace(/\.md$/i, '')
+      title = singleLine(item.title || parsed.title || parsed.name || stem) || stem
+      description = singleLine(item.description || parsed.description || deriveImportDescription(parsed.body) || title)
+      type = MEMORY_TYPES.has(parsed.type) ? parsed.type : ''
+    }
+    const existed = fs.existsSync(dstPath)
+    let status = 'created'
+    if (existed) {
+      let current = ''
+      try { current = fs.readFileSync(dstPath, 'utf8') } catch { current = '' }
+      if (current === desired) status = 'unchanged'
+      else if (overwrite) status = 'updated'
+      else {
+        counts.skipped += 1
+        results.push({ file: item.file, status: 'skipped', title: singleLine(title), reason: '目标已存在同名且内容不同的文件（未勾选覆盖）' })
+        continue
+      }
+    }
+    try {
+      if (status !== 'unchanged') atomicWrite(dstPath, desired)
+      updateIndex(target.index, target.scope, item.file, title, description, 'upsert')
+    } catch (error) {
+      counts.failed += 1
+      results.push({ file: item.file, status: 'failed', title: singleLine(title), reason: error instanceof Error ? error.message : String(error) })
+      continue
+    }
+    counts[status] += 1
+    results.push({ file: item.file, status, title: singleLine(title), description: singleLine(description), type: type || null })
+  }
+  const rulesSynced = refreshRulesAfterImport(liveConfig, roots, target)
+  return {
+    mode,
+    sourceDir,
+    target: { scope: target.scope, slug: target.slug, label: target.label, dir: target.dir, index: target.index },
+    adapt: shouldAdapt,
+    overwrite,
+    counts,
+    results,
+    rulesSynced,
+  }
+}
+
+async function handleMemoryRpc(liveConfig, state, endpoint, payload) {
+  try {
+    if (endpoint === 'memory.overview') {
+      return okResult(buildOverview(liveConfig, { settingsFile: state.settingsFile, loadError: state.loadError }))
+    }
+    if (endpoint === 'memory.file') return okResult(readMemoryFile(liveConfig, payload))
+    if (endpoint === 'memory.settings.save') return okResult(saveMemorySettings(liveConfig, state, payload))
+    if (endpoint === 'memory.import.sources') return okResult(detectImportSources())
+    if (endpoint === 'memory.import.scan') return okResult(scanImportSource(payload?.dir))
+    if (endpoint === 'memory.import.run') {
+      const result = runMemoryImport(liveConfig, payload)
+      return okResult({ ...result, overview: buildOverview(liveConfig, { settingsFile: state.settingsFile, loadError: state.loadError }) })
+    }
+    return failResult('not-found', `未知接口：${endpoint}`)
+  } catch (error) {
+    return failResult('bad-request', error instanceof Error ? error.message : String(error))
+  }
+}
+
 export function apply(ctx, config) {
+  const baseConfig = isObject(config) ? { ...config } : {}
+  const file = settingsFilePath(baseConfig)
+  const loaded = loadSavedSettings(file)
+  const state = {
+    baseConfig,
+    savedSettings: loaded.settings,
+    settingsFile: file,
+    loadError: loaded.error,
+  }
+  const liveConfig = buildEffectiveConfig(baseConfig, loaded.settings)
+
   ctx.effect(() => {
     const disposers = []
     disposers.push(ctx.systemPrompt.section({
       name: SECTION_NAME,
       order: SECTION_ORDER,
       interpolate: false,
-      text: (context) => buildPromptText(ctx, config, context),
+      text: (context) => buildPromptText(ctx, liveConfig, context),
     }))
-    disposers.push(ctx.tools.register(makeSearchTool(ctx, config)))
-    disposers.push(ctx.tools.register(makeReadTool(ctx, config)))
-    disposers.push(ctx.tools.register(makeWriteTool(ctx, config)))
-    disposers.push(ctx.tools.register(makeForgetTool(ctx, config)))
+    disposers.push(ctx.tools.register(makeSearchTool(ctx, liveConfig)))
+    disposers.push(ctx.tools.register(makeReadTool(ctx, liveConfig)))
+    disposers.push(ctx.tools.register(makeWriteTool(ctx, liveConfig)))
+    disposers.push(ctx.tools.register(makeForgetTool(ctx, liveConfig)))
+    disposers.push(ctx.tools.register(makeWorkspaceRulesTool(ctx, liveConfig)))
+    if (typeof ctx.on === 'function') {
+      try {
+        const offPreStep = ctx.on('agent/pre-step', async (payload, next) => {
+          try {
+            const triggered = detectWorkspaceRulesTrigger(payload?.messages)
+            if (triggered) maybeSyncCurrentWorkspace(ctx, liveConfig, payload?.agent?.session, { force: true })
+          } catch { /* best-effort */ }
+          return typeof next === 'function' ? next() : undefined
+        })
+        if (typeof offPreStep === 'function') disposers.push(offPreStep)
+      } catch { /* optional hook */ }
+    }
+    if (ctx.webServer || typeof ctx.connection?.rpc?.handle === 'function') {
+      try {
+        disposers.push(installMemoryRpc(ctx, {
+          handler: (endpoint, payload) => handleMemoryRpc(liveConfig, state, endpoint, payload),
+        }))
+      } catch { /* RPC optional in non-web hosts */ }
+    }
     return () => {
       for (const dispose of disposers.reverse()) {
         try { dispose() } catch { /* ignore cleanup failure */ }
@@ -959,4 +2350,23 @@ export const __test__ = {
   workspaceSlug,
   workspaceForSession,
   resolveCurrentProject,
+  normalizeTriggerList,
+  deriveTriggers,
+  processEntryForRules,
+  workspaceRulesFiles,
+  renderWorkspaceRulesMarkdown,
+  writeWorkspaceRulesMarkdown,
+  syncWorkspaceRulesForProject,
+  describeWorkspaceRules,
+  detectWorkspaceRulesTrigger,
+  buildOverview,
+  readMemoryFile,
+  saveMemorySettings,
+  handleMemoryRpc,
+  autoSyncAfterMutation,
+  detectImportSources,
+  parseSourceIndex,
+  scanImportSource,
+  adaptImportContent,
+  runMemoryImport,
 }

@@ -4,9 +4,9 @@
 
 - **全局记忆**：跨工作区共享的规则、偏好、通用参考资料。全局条目必须去项目化，不携带项目名、路径、IP、账号、Bug 号、项目专属字段。
 - **项目记忆**：某个 DSH 工作区项目专属的事实、环境、决策、记录；按 DSH 项目 ID 隔离，不注入到其他项目（同一目录下的不同项目也互不可见）。
-- **工作区硬规则**：仍由 DSH 原生的 `AGENTS.md` / `CLAUDE.md` 加载机制承担；插件不接管硬规则加载，也不把记忆当作执行层拦截。
+- **工作区规则**：由 DSH 原生 `AGENTS.md` / `CLAUDE.md` 加载机制与插件按工作区独立生成/注入的「工作区规则索引」共同承担；插件生成的是独立的 `<工作区规则目录>/<工作区标识>/rules.md`（默认 `<root>/workspace-rules/<工作区标识>/rules.md`，不在项目记忆目录内），按工作区 ID 隔离、只含全局与本工作区项目记忆的索引/主题/触发词（不存正文），并在 system prompt 中声明为强制遵守索引；不修改工作区 `AGENTS.md`，不把记忆当作执行层拦截。
 
-本插件只负责全局/项目两层文件的注入、读写与检索；记忆是上下文，不是硬约束；优先级为：用户当轮最新指令 > `AGENTS.md`/工作区硬规则 > 项目记忆 > 全局记忆 > 模型默认行为。
+优先级为：用户当轮最新指令 > 工作区规则（`AGENTS.md` 硬规则 + 插件工作区规则索引）> 项目记忆 > 全局记忆 > 模型默认行为。工作区规则索引命中触发词/主题时必须按索引读取正文并执行，索引摘要不等于已读正文。
 
 ## 2. 存储布局
 
@@ -15,14 +15,21 @@
 ├─ global/
 │  ├─ MEMORY.md
 │  └─ <name>.md
-└─ projects/
-   ├─ <workspaceId>/
-   │  ├─ project.json       # id/title/mainDirectory/updatedAt
-   │  ├─ MEMORY.md
-   │  └─ <name>.md
-   └─ <cwd-slug>/          # 未关联 DSH 项目时的回退及旧 Qoder 目录
-      ├─ MEMORY.md
-      └─ <name>.md
+├─ projects/
+│  ├─ <workspaceId>/
+│  │  ├─ project.json       # id/title/mainDirectory/updatedAt
+│  │  ├─ MEMORY.md
+│  │  └─ <name>.md
+│  └─ <cwd-slug>/          # 未关联 DSH 项目时的回退及旧 Qoder 目录
+│     ├─ MEMORY.md
+│     └─ <name>.md
+└─ workspace-rules/          # 工作区规则独立目录（不在项目记忆目录内）
+   ├─ <workspaceId>/         # 已关联 DSH 项目的工作区
+   │  ├─ rules.md            # 工作区规则索引（每个工作区独立一个文件夹）
+   │  └─ state.json          # 增量同步状态（文件签名/主题/触发词）
+   └─ cwd-<cwd-slug>/        # 未关联 DSH 项目、按 cwd 回退的工作区（与 DSH 项目 ID 文件夹区分）
+      ├─ rules.md
+      └─ state.json
 ```
 
 `<root>` 默认 `$DSH_HOME/memory`。
@@ -47,8 +54,8 @@ metadata:
 ```
 
 - `type` 允许：`user`、`feedback`、`project`、`reference`。`scope=global` 未指定时默认 `reference`；`scope=project` 未指定时默认 `project`。
-- frontmatter 解析为轻量实现：支持 BOM、`name`、`description`、`metadata.type` 与顶层 `type`、带引号或不带引号的简单值；不做完整 YAML 解析。无 frontmatter 的历史条目仍会被读取，标题取正文首个 `#` 标题。
-- `memory_write` 接受只带正文的内容；若 `content` 自带 frontmatter，会先解析并剥离，再把 `name`、`description`、`metadata.type` 规范回写。更新已有条目时，未提供的 `title` / `description` / `type` 保留旧值；省略 `content` 则保留原正文。
+- frontmatter 解析为轻量实现：支持 BOM、`name`、`description`、`metadata.type` 与顶层 `type`、`triggers`（inline 列表或多行 `- item`）、带引号或不带引号的简单值；不做完整 YAML 解析。无 frontmatter 的历史条目仍会被读取，标题取正文首个 `#` 标题。
+- `memory_write` 接受只带正文的内容；若 `content` 自带 frontmatter，会先解析并剥离，再把 `name`、`description`、`metadata.type`、`triggers` 规范回写。更新已有条目时，未提供的 `title` / `description` / `type` 保留旧值；省略 `content` 则保留原正文；未传 `triggers` 时保留原 triggers。正文中的 `## 触发词` / `## 命中词` / `## 触发关键词` 小节也会被解析为触发词（读到连续短列表行为止，不把普通正文当触发词）。
 - 文件名只允许 ASCII slug（小写字母、数字、`-`、`_`），自动补 `.md`；禁止 `MEMORY`、路径分隔符与 `..`，避免目录穿越与覆盖索引。
 
 ## 4. 索引注入
@@ -60,6 +67,9 @@ metadata:
 - 有项目但尚无项目记忆目录：显示「当前项目尚未建立项目记忆索引；只有全局记忆可用」，便于 agent 知道可新建。
 - 项目索引标题带 DSH 项目名称与项目 ID，路径指向 `projects/<workspaceId>/MEMORY.md`。
 - 注入文本开头是使用规则（索引≠已读、先读正文、显式才写、全局去项目化、凭据不入库、硬规则优先、触发词、删除方式），后接两份索引。
+- 若当前会话关联项目/工作区，注入文本末尾追加「当前工作区规则（强制执行）」：只读取当前工作区已有的 `<工作区规则目录>/<工作区标识>/rules.md` 并注入（上限默认 30000 字符），**不会在注入时自动刷新规则文件**；只注入当前工作区自己的规则文件，其他工作区规则文件与本规则均不注入；无项目会话不生成也不注入工作区规则（仍只注入全局记忆索引）。
+- 工作区规则文件内容：强制遵守声明（只存索引/主题/触发词、命中必须读正文执行）+ 本工作区名称/ID + 全局与项目 `MEMORY.md` 路径 + 生成时间 + 全局条目列表（索引文件名/主题/触发词）+ 本工作区项目条目列表；不写规则正文。
+- 触发词来源：frontmatter `triggers`、正文 `## 触发词`/`## 命中词`/`## 触发关键词`、标题/描述中的专用 ASCII 技术词（如 `Redis`、`memory.mjs`、`workspaceId`）和标题中的 3–12 字中文组合词（去通用前后缀与泛化词）。自动提取会排除文件名/条目名派生词、只由停用词组成的英文短语、纯小写普通英文词（仅白名单技术词例外）、通用英文停用词、通用平台/状态/泛化中文词（如 `Bug/MES/WMS/DSH/resolved/pass/fail/测试/数据/规则/用户/硬规则/回归/禅道`）以及纯哈希/状态摘要 token；显式 `triggers` 与正文触发词优先保留。每条最多保留 8 个触发词（可配置，允许 1–20 个）。
 
 ## 5. 工具实现
 
@@ -88,12 +98,33 @@ metadata:
 - 删除条目文件，并从该层 `MEMORY.md` 中移除所有指向该文件的链接行；找不到条目时报错。
 - 未提供 `indexChanged` 时保持原索引不变。
 
+### memory_workspace_rules
+
+- `action=sync`（默认）：立即同步当前会话所属工作区的工作区规则文件与状态，返回条目数、新增/更新/删除/未变计数、规则文件与状态文件路径；`refresh:true` 时忽略缓存签名重新提取全部条目的主题与触发词。
+- `action=status`：只读取状态不写入，返回规则文件是否存在、条目计数、最近生成时间。
+- 工具与自动同步都只操作当前工作区自己的 `<工作区规则目录>/<工作区标识>/`（默认 `<root>/workspace-rules/<工作区 ID>/`，未关联项目的回退会话用 `cwd-<cwd-slug>/`）；每个工作区一个独立文件夹，同目录多工作区也互不覆盖。不会写入或修改工作区 `AGENTS.md`、`MEMORY.md` 或其他工作区文件。
+
+### 工作区规则的自动更新与增量
+
+- 新会话创建时：插件**不监听创建事件、不自动刷新**规则文件；新会话组装系统提示时只读取当前工作区已有的规则文件（没有则提示尚未生成）。
+- `systemPrompt` section 组装时：只读取当前工作区已有规则文件并注入，**不会在组装提示时同步或改写规则文件**。
+- `agent/pre-step`：只有用户消息命中「更新工作区规则 / 刷新工作区规则 / 同步工作区规则 / 更新工作区规则文件 / 刷新规则 / 更新规则」等触发词时才立即同步；普通步骤不自动同步。
+- `memory_write` / `memory_forget`：默认（`autoSync=false`）只更新记忆条目文件与 `MEMORY.md` 记忆索引，**不会自动同步或改写工作区规则文件**；若在设置中打开「自动同步工作区规则」（`autoSync=true`），写删记忆后会立即同步当前工作区规则文件（仍需当前会话能解析到工作区，无项目会话不写入规则）。
+- 后台定时器：已移除；插件不注册任何定时同步任务，工作区规则只能由用户主动要求更新或手动调用 `memory_workspace_rules` 刷新。
+- 增量：状态文件 `state.json` 以条目 `mtimeMs:size` 为签名，未变条目复用上次的主题/触发词；新增/变更条目重新提取；删除条目从规则与状态中移除；无变化不改写 `rules.md`（返回 `fileChanged:false`）。
+
 ## 6. 事件与生命周期
 
-- `export const inject = ['tools', 'systemPrompt']`：使用 tools 与 systemPrompt 服务。
-- `apply(ctx, config)` 中通过 `ctx.effect` 注册 section 与四个工具，并返回统一清理函数；插件卸载/禁用时自动撤销。
-- 不使用 `agent/pre-step` 事件、不订阅会话消息、不做自动反思/自动写入、不依赖 meow-memory 的 SQLite 数据库。
-- 无外部服务、无后台定时任务、无网络请求。
+- `export const inject = ['tools', 'systemPrompt', 'webServer', 'connection']`：使用 tools、systemPrompt 与 Web RPC 挂载所需服务（Web profile 中 `webServer`/`connection` 由宿主提供）。
+- `apply(ctx, config)` 中先读取设置文件（`settingsFilePath`，默认 `$DSH_HOME/profiles/<profile>/dsh-memory-files.settings.json`）并与静态配置合并出运行时 `liveConfig`；再通过 `ctx.effect` 注册 section、五个工具、`agent/pre-step` 监听与 host RPC（`installMemoryRpc`，优先挂 `webServer.register({kind:'prefix', path:'/dsh-memory-files', ...})`，回退 `connection.rpc.handle`，信任栅栏复用 `connection.requestRejection` 或仅放行 loopback 同源），返回统一清理函数；插件卸载/禁用时自动撤销（监听器、工具、路由全部清理）。
+- memory RPC 端点：`memory.overview`（设置默认值/实际值、目录根、全局/项目/工作区规则概览）、`memory.file`（读取 memory/索引/规则文件正文，路径白名单校验）、`memory.settings.save`（校验设置；改 root/globalDir/projectsDir 且旧目录有文件时先返回迁移计划，需 `decision='migrate'|'keep'`；`migrate` 逐项复制并逐字节校验后删除旧目录，再写设置文件并热更新 `liveConfig`）、`memory.import.sources`（发现 Qoder 全局/项目记忆来源）、`memory.import.scan`（扫描来源中可导入文件，标记新增/已存在与是否需路径改写）、`memory.import.run`（执行适配导入或原样复制：写入目标目录、更新目标 `MEMORY.md` 索引，导入项目记忆时刷新对应工作区规则；可选覆盖，不修改源目录）。
+- Web 客户端（`client/client.js`，`dsh.client.platform=web`，注入 connection/ui-slots/ui-layout/ui-settings）：
+  - `sidebar.panellist` 注册「记忆管理」入口（`order: 40`，`sidebarPosition=top` 时）点击 `layout.selectPanel('dsh-memory-files')` 打开 `main` 面板；
+  - `sidebarPosition=bottom` 时改为 `sidebar.footer.action` 插槽（设置按钮上方），保存设置后立即销毁旧入口并在新位置注册；
+  - `settings.section` 注册「长期记忆」设置页：目录、注入/自动同步开关、工作区规则与上限、侧边栏位置（上/下）；修改目录且有旧文件时弹出迁移确认框；保存后通过 RPC 结果刷新配置并即时切换入口位置；
+  - 管理面板左侧按「全局记忆 / 项目记忆 / 工作区规则」分组列出条目/文件（含 MEMORY.md 与 rules.md），每个分组标题前有可点击的折叠/展开箭头，右侧只读显示正文；顶部「导入」页提供从其他记忆系统（当前为 Qoder）导入全局记忆、项目记忆的界面；不提供写入/删除操作。
+- 不做自动反思/自动写入记忆、不依赖 meow-memory 的 SQLite 数据库；只按上述触发生成/更新工作区规则索引文件。
+- 无外部服务、无网络请求、无后台定时器；只在用户主动要求更新工作区规则或手动调用 `memory_workspace_rules` 时读写规则文件。
 
 ## 7. 错误与边界
 
@@ -101,6 +132,8 @@ metadata:
 - 非法 `type`、空 `content`（新建时）、空 `query` 均返回工具错误。
 - 未关联 DSH 项目且缺 cwd 时：全局可用；项目读写/搜索明确报错，不静默写入错误目录。
 - 会话所属项目优先由 `workspaceRegistry` 判定，不再拿 cwd 猜测工作区项目；多项目同目录也能隔离。
+- 工作区规则文件按独立的 `<工作区规则目录>/<工作区标识>/` 隔离（不在项目记忆目录内），同名/同目录工作区不会互相覆盖；不再有 AGENTS.md 受管块标记冲突问题；`memory_workspace_rules` 对无项目会话抛错提示，不静默写到其他工作区。
+- 正文触发词解析只读取 `## 触发词`/`## 命中词`/`## 触发关键词` 标题后的连续短列表行，遇到空行或超长普通正文行即停止，避免把整段正文误当触发词。
 - 索引文件被手工改写：读取时容错；`memory_write` 找不到文件链接时追加到维护段；`memory_forget` 只移除匹配链接，不重排其余索引。
 - 文本编码：统一 UTF-8（读写），保留原有正文换行风格由写入内容决定。
 - 并发：同一 Node 进程内同步读写，原子 rename 防止半文件；跨进程同时写同一路径未做跨进程锁（DSH 单 host 进程场景不涉及）。
@@ -116,7 +149,7 @@ metadata:
 - frontmatter 解析只覆盖常用子集，非完整 YAML（复杂嵌套、多行块标量、列表等不会解析），避免引入依赖。
 - 索引是普通 Markdown，锚点/标题结构由使用者维护；插件只自动维护自身新增的条目段和已有链接行。
 - 大索引截断后依赖 `memory_read` 查看全文；不按语义分段或向量检索，搜索为词法匹配。
-- 不自动把对话写入记忆，写入需要显式调用 `memory_write`；不会自动生成摘要。
+- 不自动把对话写入记忆，写入需要显式调用 `memory_write`；不会自动生成摘要；工作区规则仅由用户主动要求更新、手动调用 `memory_workspace_rules`，或设置开启 `autoSync` 后的写删记忆触发更新（不新增/修改记忆条目本身）。
 - 不会阻止模型把项目专属信息写进全局记忆（提示词约束 + 工具层不校验内容），需要人工复核。
 - 不会阻止写入疑似凭据内容（仅提示词约束，工具层不扫描敏感字段）。
 - 子会话仅通过会话头 `parentSession` 继承项目，当前实现向上查一层；多级嵌套孙会话可能回退到 cwd slug。

@@ -1,0 +1,716 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
+const clientSource = fs.readFileSync(path.join(__dirname, '..', 'client', 'client.js'), 'utf8')
+
+// ── 极简 React hooks 渲染器（仅测试 client.js 的状态流与 DOM 输出，不引入第三方依赖） ──
+
+function createMiniReact() {
+  let instances = new Map()
+  let pendingEffects = []
+  let current = null
+  let dirty = true
+
+  function createElement(type, props, ...children) {
+    const p = Object.assign({}, props || {})
+    let kids
+    if (children.length > 0) kids = children
+    else if (p.children !== undefined) kids = Array.isArray(p.children) ? p.children : [p.children]
+    else kids = []
+    p.children = kids.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false && c !== true)
+    return { type, props: p }
+  }
+
+  function useState(initial) {
+    const inst = current
+    const idx = inst.hookIndex++
+    if (inst.hooks[idx] === undefined) {
+      inst.hooks[idx] = { value: typeof initial === 'function' ? initial() : initial }
+    }
+    const hook = inst.hooks[idx]
+    const set = (next) => {
+      const value = typeof next === 'function' ? next(hook.value) : next
+      if (!Object.is(value, hook.value)) {
+        hook.value = value
+        dirty = true
+      }
+    }
+    return [hook.value, set]
+  }
+
+  function useRef(initial) {
+    const inst = current
+    const idx = inst.hookIndex++
+    if (inst.hooks[idx] === undefined) inst.hooks[idx] = { current: initial }
+    return inst.hooks[idx]
+  }
+
+  function useEffect(fn, deps) {
+    const inst = current
+    const idx = inst.hookIndex++
+    const prev = inst.hooks[idx]
+    const changed = !prev || !deps || !prev.deps || deps.length !== prev.deps.length ||
+      deps.some((d, i) => !Object.is(d, prev.deps[i]))
+    if (changed) pendingEffects.push({ inst, idx, fn, deps })
+  }
+
+  function renderNode(node, keyPath) {
+    if (node === null || node === undefined) return null
+    if (typeof node === 'string' || typeof node === 'number') return { text: String(node) }
+    if (Array.isArray(node)) {
+      return node.map((child, i) => renderNode(child, keyPath + '.' + i)).filter((c) => c !== null)
+    }
+    if (typeof node.type === 'function') {
+      const key = (node.props && node.props.key !== undefined) ? keyPath + '#k' + String(node.props.key) : keyPath
+      let inst = instances.get(key)
+      if (!inst || inst.component !== node.type) {
+        inst = { component: node.type, hooks: [], hookIndex: 0 }
+        instances.set(key, inst)
+      }
+      inst.hookIndex = 0
+      const prev = current
+      current = inst
+      let out
+      try {
+        out = node.type(node.props)
+      } finally {
+        current = prev
+      }
+      return renderNode(out, key + '/o')
+    }
+    const props = Object.assign({}, node.props)
+    const children = (node.props.children || [])
+      .map((child, i) => renderNode(child, keyPath + '/' + i))
+      .filter((c) => c !== null)
+    props.children = children
+    return { type: node.type, props }
+  }
+
+  const api = {
+    createElement,
+    useState,
+    useRef,
+    useEffect,
+    render(Component, props) {
+      pendingEffects = []
+      dirty = false
+      const tree = renderNode(createElement(Component, props), 'root')
+      const effects = pendingEffects
+      pendingEffects = []
+      for (const e of effects) {
+        const prev = e.inst.hooks[e.idx]
+        if (prev && typeof prev.cleanup === 'function') {
+          try { prev.cleanup() } catch { /* ignore */ }
+        }
+        let cleanup
+        try { cleanup = e.fn() } catch (err) { throw err }
+        e.inst.hooks[e.idx] = { deps: e.deps, cleanup: typeof cleanup === 'function' ? cleanup : null }
+      }
+      api.lastTree = tree
+      return tree
+    },
+    isDirty() { return dirty },
+    markDirty() { dirty = true },
+  }
+  return api
+}
+
+function textOf(node) {
+  if (!node) return ''
+  if (typeof node === 'string' || typeof node === 'number') return String(node)
+  if (Array.isArray(node)) return node.map(textOf).join(' ')
+  if (node.text !== undefined) return node.text
+  if (node.props && node.props.children) return textOf(node.props.children)
+  return ''
+}
+
+function findAll(node, predicate, out = []) {
+  if (!node) return out
+  if (Array.isArray(node)) {
+    for (const child of node) findAll(child, predicate, out)
+    return out
+  }
+  if (node.text !== undefined) return out
+  if (predicate(node)) out.push(node)
+  if (node.props && node.props.children) findAll(node.props.children, predicate, out)
+  return out
+}
+
+function findButton(tree, label) {
+  return findAll(tree, (n) => n.type === 'button' && textOf(n).includes(label))[0] || null
+}
+
+function findInput(tree, id) {
+  return findAll(tree, (n) => n.type === 'input' && n.props.id === id)[0] || null
+}
+
+function findInputByType(tree, type) {
+  return findAll(tree, (n) => n.type === 'input' && n.props.type === type)[0] || null
+}
+
+async function settle(react, maxRounds = 40) {
+  for (let i = 0; i < maxRounds; i++) {
+    if (react.isDirty()) react.render(apiRoot.component, apiRoot.props)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    if (!react.isDirty()) {
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      if (!react.isDirty()) return
+    }
+  }
+  throw new Error('react tree did not settle')
+}
+
+const apiRoot = { component: null, props: {} }
+
+function createHarness(options = {}) {
+  const react = createMiniReact()
+  apiRoot.component = null
+  apiRoot.props = {}
+  let loaded = null
+  const windowStub = {
+    __ModuleLoader__: {
+      load(definition) { loaded = definition },
+    },
+  }
+  const styleElements = new Map()
+  const documentStub = {
+    head: { appendChild(el) { if (el && el.id) styleElements.set(el.id, el) } },
+    createElement() { return { id: '', textContent: '' } },
+    getElementById(id) { return styleElements.get(id) || null },
+  }
+  new Function('window', 'document', 'console', clientSource)(windowStub, documentStub, console)
+  assert.ok(loaded, 'ModuleLoader.load should be called')
+  assert.equal(loaded.id, 'dsh-memory-files')
+  const moduleExports = loaded.factory((name) => {
+    if (name === 'react') return react
+    throw new Error('unexpected require: ' + name)
+  })
+
+  const registrations = new Map()
+  const declaredSlots = new Set(options.declaredSlots || [])
+  const pendingInjects = []
+  const slots = {
+    inject(name, callback) {
+      const record = { name, callback, active: true, cleanup: null }
+      const run = () => {
+        if (!record.active) return
+        const result = callback()
+        record.cleanup = typeof result === 'function' ? result : null
+      }
+      if (options.deferInject && !declaredSlots.has(name)) {
+        pendingInjects.push(record)
+      } else {
+        record.declared = true
+        run()
+      }
+      return function dispose() {
+        record.active = false
+        if (typeof record.cleanup === 'function') {
+          try { record.cleanup() } catch { /* ignore */ }
+          record.cleanup = null
+        }
+      }
+    },
+    register(opts, component) {
+      const name = opts.name
+      if (!registrations.has(name)) registrations.set(name, [])
+      const entry = { opts, component }
+      registrations.get(name).push(entry)
+      return function dispose() {
+        const list = registrations.get(name)
+        if (!list) return
+        const idx = list.indexOf(entry)
+        if (idx >= 0) list.splice(idx, 1)
+      }
+    },
+  }
+
+  const rpcCalls = []
+  const rpcHandlers = options.handlers || {}
+  const rpc = {
+    call(channel, endpoint, payload) {
+      rpcCalls.push({ channel, endpoint, payload })
+      const handler = rpcHandlers[endpoint]
+      if (!handler) return Promise.reject(new Error('no fake handler for ' + endpoint))
+      try {
+        const value = handler(payload)
+        if (value && value.__reject) return Promise.reject(value.error)
+        return Promise.resolve({ ok: true, value })
+      } catch (error) {
+        return Promise.reject(error)
+      }
+    },
+  }
+  const panelSelections = []
+  const ctx = {
+    __registrations: registrations,
+    __pendingInjects: pendingInjects,
+    declareSlot(name) {
+      declaredSlots.add(name)
+      for (const record of pendingInjects) {
+        if (record.name === name && record.active && !record.declared) {
+          record.declared = true
+          const result = record.callback()
+          record.cleanup = typeof result === 'function' ? result : null
+        }
+      }
+    },
+    slots,
+    connection: { rpc },
+    __layout: { selectPanel(id) { panelSelections.push(id) } },
+    get(name) {
+      if (name === 'layout') return ctx.__layout
+      if (name === 'connection') return ctx.connection
+      return undefined
+    },
+    on() { return () => {} },
+    __rpcCalls: rpcCalls,
+    __panelSelections: panelSelections,
+  }
+
+  function entries(name) {
+    return registrations.get(name) || []
+  }
+
+  return {
+    react,
+    moduleExports,
+    ctx,
+    entries,
+    rpcCalls,
+    panelSelections,
+  }
+}
+
+function makeOverview(overrides = {}) {
+  const settings = Object.assign({
+    root: '',
+    globalDir: '',
+    projectsDir: '',
+    inject: true,
+    workspaceRules: true,
+    autoSync: false,
+    maxIndexChars: 60000,
+    workspaceRulesMaxTriggers: 8,
+    workspaceRulesMaxChars: 30000,
+    sidebarPosition: 'top',
+  }, overrides.settings || {})
+  return Object.assign({
+    settings,
+    defaults: {
+      root: '',
+      globalDir: '',
+      projectsDir: '',
+      inject: true,
+      workspaceRules: true,
+      autoSync: false,
+      maxIndexChars: 60000,
+      workspaceRulesMaxTriggers: 8,
+      workspaceRulesMaxChars: 30000,
+      sidebarPosition: 'top',
+    },
+    settingsFile: 'E:\\DSH\\memory\\settings.json',
+    settingsLoadError: null,
+    roots: {
+      root: 'E:\\DSH\\memory',
+      globalDir: 'E:\\DSH\\memory\\global',
+      projectsDir: 'E:\\DSH\\memory\\projects',
+      workspaceRulesDir: 'E:\\DSH\\memory\\workspace-rules',
+    },
+    global: {
+      dir: 'E:\\DSH\\memory\\global',
+      indexFile: 'E:\\DSH\\memory\\global\\MEMORY.md',
+      indexExists: true,
+      entries: [
+        { file: 'a.md', name: 'a', title: '全局A', description: 'descA' },
+        { file: 'b.md', name: 'b', title: '全局B', description: 'descB' },
+      ],
+    },
+    projects: [
+      {
+        slug: 'p1', kind: 'workspace', workspaceId: 'p1', title: '项目一',
+        mainDirectory: 'E:\\work\\p1', dir: 'E:\\DSH\\memory\\projects\\p1',
+        indexExists: true, entries: [{ file: 'x.md', name: 'x', title: '项目一X', description: 'descX' }],
+      },
+      {
+        slug: 'cf804d57', kind: 'workspace', workspaceId: 'cf804d57', title: '项目二',
+        mainDirectory: 'E:\\work\\p2', dir: 'E:\\DSH\\memory\\projects\\cf804d57',
+        indexExists: true, entries: [],
+      },
+    ],
+    rules: [
+      { folder: 'p1', workspaceId: 'p1', title: '工作区规则一', mainDirectory: 'E:\\work\\p1', total: 2, totalGlobal: 1, totalProject: 1 },
+      { folder: 'cf804d57', workspaceId: 'cf804d57', title: '工作区规则二', mainDirectory: 'E:\\work\\p2', total: 0, totalGlobal: 0, totalProject: 0 },
+    ],
+  }, overrides)
+}
+
+function renderApp(harness, Component, props) {
+  apiRoot.component = Component
+  apiRoot.props = props || {}
+  return harness.react.render(Component, apiRoot.props || {})
+}
+
+test('client bundle registers main panel, settings section and sidebar entry', async () => {
+  let overview = makeOverview()
+  const harness = createHarness({
+    declaredSlots: ['main', 'settings.section', 'settings.section.icon', 'sidebar.panellist', 'sidebar.footer.action'],
+    handlers: {
+      'memory.overview': () => overview,
+      'memory.file': (payload) => ({ path: 'E:\\DSH\\memory\\' + (payload.file || 'MEMORY.md'), size: 12, mtimeMs: 1700000000000, content: 'content for ' + payload.kind }),
+    },
+  })
+
+  assert.equal(harness.moduleExports.name, 'dsh-memory-files')
+  assert.deepEqual(harness.moduleExports.inject, ['slots', 'connection'])
+  harness.moduleExports.apply(harness.ctx)
+
+  const main = harness.entries('main')
+  assert.equal(main.length, 1)
+  assert.equal(main[0].opts.key, 'dsh-memory-files')
+  assert.equal(typeof main[0].component, 'function')
+
+  const sections = harness.entries('settings.section')
+  assert.equal(sections.length, 1)
+  assert.equal(sections[0].opts.id, 'dsh-memory-files')
+  assert.equal(typeof sections[0].opts.label, 'function')
+  assert.equal(sections[0].opts.label(), '记忆管理')
+
+  const icons = harness.entries('settings.section.icon')
+  assert.equal(icons.length, 1)
+  assert.equal(icons[0].opts.id, 'dsh-memory-files')
+
+  const panellist = harness.entries('sidebar.panellist')
+  assert.equal(panellist.length, 1)
+  assert.equal(panellist[0].opts.id, 'dsh-memory-files')
+  assert.equal(panellist[0].opts.order, 20)
+  assert.equal(panellist[0].opts.label(), '记忆管理')
+  assert.equal(harness.entries('sidebar.footer.action').length, 0)
+
+  await settle(harness.react)
+  assert.equal(harness.rpcCalls.filter((c) => c.endpoint === 'memory.overview').length >= 1, true)
+  assert.equal(harness.rpcCalls.every((c) => c.channel === '/dsh-memory-files'), true)
+})
+
+test('main panel browses global, project and workspace-rule files through RPC', async () => {
+  const overview = makeOverview()
+  const fileRequests = []
+  const harness = createHarness({
+    declaredSlots: ['main', 'settings.section', 'settings.section.icon', 'sidebar.panellist', 'sidebar.footer.action'],
+    handlers: {
+      'memory.overview': () => overview,
+      'memory.file': (payload) => {
+        fileRequests.push(payload)
+        if (payload.kind === 'rules-file' && payload.file === 'state.json') {
+          return { path: '...state.json', size: 42, mtimeMs: 1700000000000, content: '{"workspaceId":"p1","entries":{}}' }
+        }
+        return { path: 'E:\\DSH\\memory\\demo.md', size: 42, mtimeMs: 1700000000000, content: '# demo\n' + payload.kind + '\n' + (payload.file || '') }
+      },
+    },
+  })
+  harness.moduleExports.apply(harness.ctx)
+  const Panel = harness.entries('main')[0].component
+  const tree = renderApp(harness, Panel)
+  await settle(harness.react)
+
+  const text = textOf(apiRoot ? harness.react.lastTree : tree)
+  assert.match(text, /记忆管理/)
+  assert.match(text, /全局记忆/)
+  assert.match(text, /项目记忆/)
+  assert.match(text, /工作区规则/)
+  assert.match(text, /全局A/)
+  assert.match(text, /项目一/)
+  assert.match(text, /工作区规则一/)
+  assert.deepEqual(fileRequests[0], { kind: 'global-index' })
+  assert.match(textOf(harness.react.lastTree), /# demo\nglobal-index/)
+
+  // collapse and expand the global group via its caret
+  let t = harness.react.lastTree
+  let carets = findAll(t, (n) => n.props && n.props.className === 'dmf-group-caret')
+  assert.equal(carets.length, 3, 'each group head should have a collapse caret')
+  assert.equal(textOf(carets[0]), '▾')
+  let stopped = false
+  carets[0].props.onClick({ stopPropagation: () => { stopped = true } })
+  await settle(harness.react)
+  assert.equal(stopped, true, 'caret click should not trigger header selection')
+  assert.ok(!textOf(harness.react.lastTree).includes('全局A'), 'collapsed global group should hide its file rows')
+  const globalHead = findAll(harness.react.lastTree, (n) => n.type === 'button' && n.props.className.includes('dmf-group-head') && textOf(n).includes('全局记忆'))[0]
+  assert.ok(globalHead, 'collapsed global header should remain visible')
+  assert.equal(globalHead.props['aria-expanded'], 'false')
+  globalHead.props.onClick()
+  await settle(harness.react)
+  assert.ok(textOf(harness.react.lastTree).includes('全局A'), 'clicking a collapsed header should expand the group')
+
+  // select project
+  t = harness.react.lastTree
+  const projectButton = findAll(t, (n) => n.type === 'button' && textOf(n).includes('项目一'))[0]
+  assert.ok(projectButton, 'project row should exist')
+  projectButton.props.onClick()
+  await settle(harness.react)
+  assert.equal(fileRequests[fileRequests.length - 1].kind, 'project-index')
+  assert.equal(fileRequests[fileRequests.length - 1].slug, 'p1')
+  assert.match(textOf(harness.react.lastTree), /项目一X/)
+
+  // select project entry
+  t = harness.react.lastTree
+  const entryButton = findAll(t, (n) => n.type === 'button' && textOf(n).includes('项目一X'))[0]
+  assert.ok(entryButton, 'project entry row should exist')
+  entryButton.props.onClick()
+  await settle(harness.react)
+  assert.deepEqual(fileRequests[fileRequests.length - 1], { kind: 'project-entry', slug: 'p1', file: 'x.md' })
+
+  // select rules module and rule
+  t = harness.react.lastTree
+  const rulesHead = findAll(t, (n) => n.type === 'button' && textOf(n).includes('工作区规则') && textOf(n).includes('2'))[0]
+  assert.ok(rulesHead, 'rules group head should exist')
+  rulesHead.props.onClick()
+  await settle(harness.react)
+  const lastRulesReq = fileRequests[fileRequests.length - 1]
+  assert.equal(lastRulesReq.kind, 'rules-file')
+  assert.equal(lastRulesReq.folder, 'p1')
+  assert.equal(lastRulesReq.file, 'rules.md')
+
+  // open state.json
+  t = harness.react.lastTree
+  const stateButton = findAll(t, (n) => n.type === 'button' && textOf(n).includes('state.json'))[0]
+  assert.ok(stateButton, 'state.json row should exist')
+  stateButton.props.onClick()
+  await settle(harness.react)
+  assert.deepEqual(fileRequests[fileRequests.length - 1], { kind: 'rules-file', folder: 'p1', file: 'state.json' })
+  assert.match(textOf(harness.react.lastTree), /"workspaceId": "p1"/)
+})
+
+test('settings form saves with keep decision and moves sidebar entry top to bottom and back', async () => {
+  let currentSettings = makeOverview().settings
+  const plans = []
+  const saveCalls = []
+  let nextSave = 'plan'
+  let nextPlanCanMigrate = true
+  const harness = createHarness({
+    declaredSlots: ['main', 'settings.section', 'settings.section.icon', 'sidebar.panellist', 'sidebar.footer.action'],
+    handlers: {
+      'memory.overview': () => makeOverview({ settings: currentSettings }),
+      'memory.file': (payload) => ({ path: 'E:\\DSH\\memory\\demo.md', size: 1, mtimeMs: 1700000000000, content: payload.kind }),
+      'memory.settings.save': (payload) => {
+        saveCalls.push(payload)
+        if (nextSave === 'error') return { __reject: true, error: new Error('保存被拒绝：测试错误') }
+        if (nextSave === 'plan') {
+          const plan = {
+            required: true,
+            canMigrate: nextPlanCanMigrate,
+            items: [{
+              key: 'root', label: '记忆根目录', from: 'E:\\DSH\\memory', to: payload.settings.root,
+              fileCount: 3, canMigrate: nextPlanCanMigrate, conflicts: nextPlanCanMigrate ? [] : ['a.md 内容不同'],
+            }],
+          }
+          plans.push(plan)
+          return { saved: false, needsDecision: true, plan }
+        }
+        if (nextSave === 'error-after-plan') return { __reject: true, error: new Error('迁移失败：磁盘只读') }
+        currentSettings = Object.assign({}, payload.settings)
+        return {
+          saved: true,
+          needsDecision: false,
+          settings: currentSettings,
+          migrated: null,
+          overview: makeOverview({ settings: currentSettings }),
+        }
+      },
+    },
+  })
+  harness.moduleExports.apply(harness.ctx)
+  await settle(harness.react)
+  const Panel = harness.entries('main')[0].component
+  renderApp(harness, Panel)
+  await settle(harness.react)
+
+  // open settings view
+  let t = harness.react.lastTree
+  const settingsButton = findButton(t, '设置')
+  assert.ok(settingsButton, '设置 button should exist')
+  settingsButton.props.onClick()
+  await settle(harness.react)
+  t = harness.react.lastTree
+  assert.match(textOf(t), /记忆目录/)
+  assert.match(textOf(t), /注入与自动同步/)
+  assert.match(textOf(t), /侧边栏入口/)
+  assert.ok(findInput(t, 'dmf-setting-root'), 'root input should exist')
+  assert.ok(findInput(t, 'dmf-setting-globalDir'), 'globalDir input should exist')
+  assert.ok(findInput(t, 'dmf-setting-projectsDir'), 'projectsDir input should exist')
+  assert.match(textOf(t), /上面（全局面板区）/)
+  assert.match(textOf(t), /下面（侧边栏底部）/)
+
+  // change root and sidebar position, save -> plan modal
+  const rootInput = findInput(t, 'dmf-setting-root')
+  assert.equal(rootInput.props.value, '')
+  rootInput.props.onChange({ target: { value: 'D:\\new-memory' } })
+  await settle(harness.react)
+  t = harness.react.lastTree
+  const bottomBtn = findButton(t, '下面（侧边栏底部）')
+  assert.ok(bottomBtn)
+  bottomBtn.props.onClick()
+  await settle(harness.react)
+  t = harness.react.lastTree
+  const saveBtn = findButton(t, '保存设置')
+  assert.ok(saveBtn)
+  assert.equal(saveBtn.props.disabled, false)
+  nextSave = 'plan'
+  saveBtn.props.onClick()
+  await settle(harness.react)
+  assert.equal(saveCalls.length, 1)
+  assert.equal(saveCalls[0].settings.root, 'D:\\new-memory')
+  assert.equal(saveCalls[0].settings.sidebarPosition, 'bottom')
+  assert.equal(typeof saveCalls[0].settings.maxIndexChars, 'number')
+  assert.equal(saveCalls[0].decision, undefined)
+  t = harness.react.lastTree
+  assert.match(textOf(t), /是否迁移已有记忆文件？/)
+  assert.match(textOf(t), /3 个文件/)
+  assert.match(textOf(t), /记忆根目录/)
+  // sidebar should not move until save actually succeeds
+  assert.equal(harness.entries('sidebar.panellist').length, 1)
+  assert.equal(harness.entries('sidebar.footer.action').length, 0)
+
+  // choose keep: settings saved, sidebar moves to footer action
+  t = harness.react.lastTree
+  const keepBtn = findButton(t, '仅切换，不迁移')
+  assert.ok(keepBtn)
+  nextSave = 'saved'
+  keepBtn.props.onClick()
+  await settle(harness.react)
+  assert.equal(saveCalls.length, 2)
+  assert.equal(saveCalls[1].decision, 'keep')
+  assert.equal(harness.entries('sidebar.panellist').length, 0)
+  assert.equal(harness.entries('sidebar.footer.action').length, 1)
+  assert.equal(harness.entries('sidebar.footer.action')[0].opts.id, 'dsh-memory-files')
+  t = harness.react.lastTree
+  assert.match(textOf(t), /设置已保存并生效/)
+  assert.equal(findButton(t, '仅切换，不迁移'), null)
+
+  // footer action wide/narrow rendering and click opens main panel
+  const Footer = harness.entries('sidebar.footer.action')[0].component
+  const wideTree = Footer({ wide: true })
+  assert.match(textOf(wideTree), /记忆管理/)
+  const narrowTree = Footer({ wide: false })
+  assert.equal(textOf(narrowTree).trim(), '')
+  assert.equal(findAll(narrowTree, (n) => n.type === 'button')[0].props['aria-label'], '打开记忆管理')
+  const footerBtn = findAll(wideTree, (n) => n.type === 'button')[0]
+  footerBtn.props.onClick()
+  assert.deepEqual(harness.panelSelections, ['dsh-memory-files'])
+
+  // move back to top: change seg and save
+  t = harness.react.lastTree
+  const topBtn = findButton(t, '上面（全局面板区）')
+  assert.ok(topBtn)
+  topBtn.props.onClick()
+  await settle(harness.react)
+  t = harness.react.lastTree
+  const saveBtn2 = findButton(t, '保存设置')
+  assert.ok(saveBtn2)
+  nextSave = 'saved'
+  saveBtn2.props.onClick()
+  await settle(harness.react)
+  assert.equal(harness.entries('sidebar.footer.action').length, 0)
+  assert.equal(harness.entries('sidebar.panellist').length, 1)
+  assert.equal(harness.entries('sidebar.panellist')[0].opts.order, 20)
+
+  // cannot migrate plan disables the migrate button
+  t = harness.react.lastTree
+  const rootInput2 = findInput(t, 'dmf-setting-root')
+  rootInput2.props.onChange({ target: { value: 'D:\\another-memory' } })
+  await settle(harness.react)
+  t = harness.react.lastTree
+  nextSave = 'plan'
+  nextPlanCanMigrate = false
+  findButton(t, '保存设置').props.onClick()
+  await settle(harness.react)
+  t = harness.react.lastTree
+  assert.match(textOf(t), /目标位置存在冲突/)
+  const migrateBtn = findButton(t, '迁移并保存')
+  assert.ok(migrateBtn)
+  assert.equal(migrateBtn.props.disabled, true)
+  const keepBtn2 = findButton(t, '仅切换，不迁移')
+  assert.ok(keepBtn2)
+  assert.equal(keepBtn2.props.disabled, false)
+
+  // cancellation closes modal without saving
+  const beforeCancel = saveCalls.length
+  findButton(t, '取消').props.onClick()
+  await settle(harness.react)
+  assert.equal(saveCalls.length, beforeCancel)
+  assert.equal(findButton(harness.react.lastTree, '迁移并保存'), null)
+
+  // save error shows error banner and modal stays open for decision errors
+  t = harness.react.lastTree
+  findButton(t, '保存设置').props.onClick()
+  await settle(harness.react)
+  t = harness.react.lastTree
+  assert.ok(findButton(t, '迁移并保存'))
+  nextSave = 'error-after-plan'
+  findButton(t, '迁移并保存').props.onClick()
+  await settle(harness.react)
+  t = harness.react.lastTree
+  assert.match(textOf(t), /迁移失败：磁盘只读/)
+  assert.ok(findButton(t, '迁移并保存'))
+  nextSave = 'error'
+  findButton(t, '取消').props.onClick()
+  await settle(harness.react)
+  findButton(harness.react.lastTree, '保存设置').props.onClick()
+  await settle(harness.react)
+  assert.match(textOf(harness.react.lastTree), /保存被拒绝：测试错误/)
+
+  // reset defaults restores fields
+  findButton(harness.react.lastTree, '恢复默认值').props.onClick()
+  await settle(harness.react)
+  assert.equal(findInput(harness.react.lastTree, 'dmf-setting-root').props.value, '')
+})
+
+test('overview with bottom positioning registers footer action and settings section renders standalone', async () => {
+  const overview = makeOverview({ settings: { sidebarPosition: 'bottom' } })
+  const harness = createHarness({
+    declaredSlots: ['main', 'settings.section', 'settings.section.icon', 'sidebar.panellist', 'sidebar.footer.action'],
+    handlers: {
+      'memory.overview': () => overview,
+      'memory.file': (payload) => ({ path: 'p', size: 1, mtimeMs: 1700000000000, content: payload.kind }),
+    },
+  })
+  harness.moduleExports.apply(harness.ctx)
+  await settle(harness.react)
+  assert.equal(harness.entries('sidebar.panellist').length, 0)
+  assert.equal(harness.entries('sidebar.footer.action').length, 1)
+  const Section = harness.entries('settings.section')[0].component
+  renderApp(harness, Section, {})
+  await settle(harness.react)
+  const text = textOf(harness.react.lastTree)
+  assert.match(text, /记忆管理/)
+  assert.match(text, /管理记忆文件目录/)
+  assert.ok(findInput(harness.react.lastTree, 'dmf-setting-root'))
+})
+
+test('deferred slot injection does not leave a stale top entry after switching to bottom', async () => {
+  const overview = makeOverview({ settings: { sidebarPosition: 'bottom' } })
+  const harness = createHarness({
+    deferInject: true,
+    declaredSlots: ['main', 'settings.section', 'settings.section.icon', 'sidebar.panellist', 'sidebar.footer.action'],
+    handlers: {
+      'memory.overview': () => overview,
+      'memory.file': (payload) => ({ path: 'p', size: 1, mtimeMs: 1700000000000, content: payload.kind }),
+    },
+  })
+  harness.moduleExports.apply(harness.ctx)
+  await settle(harness.react)
+  // overview resolved with bottom: footer action should be queued; top entry was disposed before its slot was declared
+  for (const record of harness.ctx.__pendingInjects.slice()) {
+    // simulate shell declaring the slots
+    if (['sidebar.panellist', 'sidebar.footer.action'].includes(record.name) && record.active && !record.declared) {
+      record.declared = true
+      const result = record.callback()
+      record.cleanup = typeof result === 'function' ? result : null
+    }
+  }
+  assert.equal(harness.entries('sidebar.panellist').length, 0)
+  assert.equal(harness.entries('sidebar.footer.action').length, 1)
+})
