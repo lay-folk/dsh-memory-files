@@ -774,3 +774,101 @@ test('memory.file.save writes edited markdown, refreshes rules, and rejects unsa
   assert.equal(missingContent.ok, false)
   assert.match(missingContent.error.message, /缺少文件内容/)
 })
+
+test('memory.file.delete removes entry files, updates indexes, refreshes rules and rejects unsafe targets', async (t) => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-memory-delete-'))
+  t.after(() => fs.rmSync(temp, { recursive: true, force: true }))
+  const root = path.join(temp, 'memory')
+  fs.mkdirSync(path.join(root, 'global'), { recursive: true })
+  fs.mkdirSync(path.join(root, 'projects', 'p1'), { recursive: true })
+  fs.mkdirSync(path.join(root, 'workspace-rules', 'p1'), { recursive: true })
+  fs.writeFileSync(path.join(root, 'global', 'a.md'), '---\nname: a\ntitle: 全局A\ndescription: d\n---\n内容A\n', 'utf8')
+  fs.writeFileSync(path.join(root, 'global', 'b.md'), '---\nname: b\ntitle: 全局B\n---\n内容B\n', 'utf8')
+  fs.writeFileSync(path.join(root, 'global', 'MEMORY.md'), '# Global Index\n- [全局A](a.md) - d\n- [全局B](b.md)\n', 'utf8')
+  fs.writeFileSync(path.join(root, 'projects', 'p1', 'x.md'), '---\nname: x\ntitle: 项目X\ntriggers:\n  - 删除测试词\n---\n内容X\n', 'utf8')
+  fs.writeFileSync(path.join(root, 'projects', 'p1', 'MEMORY.md'), '# Project Index\n- [项目X](x.md)\n', 'utf8')
+  fs.writeFileSync(path.join(root, 'workspace-rules', 'p1', 'rules.md'), '# Rules\n- 删除测试词\n', 'utf8')
+  fs.writeFileSync(path.join(root, 'workspace-rules', 'p1', 'state.json'), '{"workspaceId":"p1","entries":{}}\n', 'utf8')
+  const liveConfig = { root }
+  const state = { baseConfig: { root }, savedSettings: {}, settingsFile: path.join(temp, 'settings.json'), loadError: null }
+
+  // 全局条目删除：文件与索引条目移除，工作区规则刷新不再引用
+  const beforeRules = fs.readFileSync(path.join(root, 'workspace-rules', 'p1', 'rules.md'), 'utf8')
+  assert.match(beforeRules, /删除测试词|项目X/)
+  const delGlobal = await __test__.handleMemoryRpc(liveConfig, state, 'memory.file.delete', { kind: 'global-entry', file: 'a.md' })
+  assert.equal(delGlobal.ok, true)
+  assert.equal(delGlobal.value.deleted, true)
+  assert.equal(fs.existsSync(path.join(root, 'global', 'a.md')), false)
+  const globalIndex = fs.readFileSync(path.join(root, 'global', 'MEMORY.md'), 'utf8')
+  assert.ok(!globalIndex.includes('[全局A]'))
+  assert.ok(globalIndex.includes('[全局B]'))
+  assert.ok(fs.existsSync(path.join(root, 'global', 'b.md')))
+
+  // 项目条目删除：文件、索引和规则引用同步移除
+  const delProject = await __test__.handleMemoryRpc(liveConfig, state, 'memory.file.delete', { kind: 'project-entry', slug: 'p1', file: 'x.md' })
+  assert.equal(delProject.ok, true)
+  assert.equal(fs.existsSync(path.join(root, 'projects', 'p1', 'x.md')), false)
+  assert.ok(!fs.readFileSync(path.join(root, 'projects', 'p1', 'MEMORY.md'), 'utf8').includes('[项目X]'))
+  const afterRules = fs.readFileSync(path.join(root, 'workspace-rules', 'p1', 'rules.md'), 'utf8')
+  assert.ok(!afterRules.includes('删除测试词'))
+  assert.match(afterRules, /暂无|0/)
+
+  // 索引、规则文件与非记忆文件不可删除
+  for (const payload of [
+    { kind: 'global-index' },
+    { kind: 'project-index', slug: 'p1' },
+    { kind: 'global-entry', file: 'MEMORY.md' },
+    { kind: 'rules-file', folder: 'p1', file: 'rules.md' },
+    { kind: 'rules-file', folder: 'p1', file: 'state.json' },
+    { kind: 'global-entry', file: '../secret.md' },
+  ]) {
+    const res = await __test__.handleMemoryRpc(liveConfig, state, 'memory.file.delete', payload)
+    assert.equal(res.ok, false, JSON.stringify(payload))
+    assert.equal(res.error.code, 'bad-request')
+  }
+  assert.ok(fs.existsSync(path.join(root, 'global', 'MEMORY.md')))
+  assert.ok(fs.existsSync(path.join(root, 'projects', 'p1', 'MEMORY.md')))
+  assert.ok(fs.existsSync(path.join(root, 'workspace-rules', 'p1', 'rules.md')))
+})
+
+test('memory.watch long-polls version changes from the memory directory and reports changes once', async (t) => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-memory-watch-'))
+  t.after(() => fs.rmSync(temp, { recursive: true, force: true }))
+  const root = path.join(temp, 'memory')
+  fs.mkdirSync(path.join(root, 'global'), { recursive: true })
+  fs.writeFileSync(path.join(root, 'global', 'MEMORY.md'), '# Index\n', 'utf8')
+  const hub = __test__.createMemoryWatchHub({ root }, () => {})
+  t.after(() => hub.dispose())
+
+  const initial = await hub.wait(undefined, 1000)
+  assert.equal(initial.changed, false)
+  assert.equal(typeof initial.version, 'number')
+  const stale = await hub.wait(initial.version - 1, 1000)
+  assert.equal(stale.changed, true)
+  assert.equal(stale.version, initial.version)
+
+  const pending = hub.wait(initial.version, 4000)
+  await new Promise((resolve) => setTimeout(resolve, 120))
+  fs.writeFileSync(path.join(root, 'global', 'new.md'), '---\nname: new\ntitle: 新记忆\n---\n内容\n', 'utf8')
+  const changed = await pending
+  assert.equal(changed.changed, true)
+  assert.ok(changed.version > initial.version)
+
+  // 版本一致且无变更时等到超时返回 changed=false
+  const idle = await hub.wait(changed.version, 1000)
+  assert.equal(idle.changed, false)
+  assert.equal(idle.version, changed.version)
+
+  // 支持通过 RPC 长轮询
+  const state = { baseConfig: { root }, savedSettings: {}, settingsFile: path.join(temp, 'settings.json'), loadError: null, watchHub: hub }
+  const rpcInitial = await __test__.handleMemoryRpc({ root }, state, 'memory.watch', {})
+  assert.equal(rpcInitial.ok, true)
+  assert.equal(rpcInitial.value.changed, false)
+  const rpcPending = __test__.handleMemoryRpc({ root }, state, 'memory.watch', { since: rpcInitial.value.version, timeoutMs: 3000 })
+  await new Promise((resolve) => setTimeout(resolve, 150))
+  fs.unlinkSync(path.join(root, 'global', 'MEMORY.md'))
+  const rpcChanged = await rpcPending
+  assert.equal(rpcChanged.ok, true)
+  assert.equal(rpcChanged.value.changed, true)
+  assert.ok(rpcChanged.value.version > rpcInitial.value.version)
+})

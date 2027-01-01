@@ -8,8 +8,6 @@ export const SETTINGS_FILE_NAME = 'dsh-memory-files.settings.json'
 export const SETTINGS_DEFAULTS = Object.freeze({
   inject: true,
   root: '',
-  globalDir: '',
-  projectsDir: '',
   autoSync: false,
   sidebarPosition: 'top',
   workspaceRules: true,
@@ -19,12 +17,12 @@ export const SETTINGS_DEFAULTS = Object.freeze({
 })
 
 export const MANAGED_SETTINGS_KEYS = Object.freeze([
-  'inject', 'root', 'globalDir', 'projectsDir', 'autoSync', 'sidebarPosition',
+  'inject', 'root', 'autoSync', 'sidebarPosition',
   'workspaceRules', 'workspaceRulesMaxTriggers', 'workspaceRulesMaxChars', 'maxIndexChars',
 ])
 
 const BOOLEAN_KEYS = ['inject', 'autoSync', 'workspaceRules']
-const PATH_KEYS = ['root', 'globalDir', 'projectsDir']
+const PATH_KEYS = ['root']
 const INTEGER_LIMITS = {
   workspaceRulesMaxTriggers: [1, 20],
   workspaceRulesMaxChars: [1000, 200000],
@@ -32,17 +30,6 @@ const INTEGER_LIMITS = {
 }
 
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
-
-function samePath(a, b) {
-  const left = path.resolve(a)
-  const right = path.resolve(b)
-  return process.platform === 'win32' ? left.toLowerCase() === right.toLowerCase() : left === right
-}
-
-function isInside(child, parent) {
-  const relative = path.relative(path.resolve(parent), path.resolve(child))
-  return relative !== '' && !relative.startsWith('..') && !path.isAbsolute(relative)
-}
 
 function profileDir() {
   if (typeof process.env.DSH_PROFILE_DIR === 'string' && process.env.DSH_PROFILE_DIR.trim() !== '') {
@@ -73,12 +60,10 @@ export function resolveRoots(config) {
   const root = typeof cfg.root === 'string' && cfg.root.trim() !== ''
     ? path.resolve(cfg.root.trim())
     : base
-  const globalDir = typeof cfg.globalDir === 'string' && cfg.globalDir.trim() !== ''
-    ? path.resolve(cfg.globalDir.trim())
-    : path.join(root, 'global')
-  const projectsDir = typeof cfg.projectsDir === 'string' && cfg.projectsDir.trim() !== ''
-    ? path.resolve(cfg.projectsDir.trim())
-    : path.join(root, 'projects')
+  // 全局记忆 / 项目记忆 / 工作区规则固定保存在根目录的独立子目录中，
+  // 不再允许单独指向根目录之外的路径，确保切换记忆目录时三类数据可一起迁移。
+  const globalDir = path.join(root, 'global')
+  const projectsDir = path.join(root, 'projects')
   const workspaceRulesDir = path.join(root, 'workspace-rules')
   return { root, globalDir, projectsDir, workspaceRulesDir }
 }
@@ -86,7 +71,11 @@ export function resolveRoots(config) {
 function sanitizeStoredSettings(raw) {
   const result = {}
   if (!isObject(raw)) return result
-  const check = validateSettingsPatch(raw, undefined)
+  // 旧版本曾单独保存 globalDir / projectsDir；现在固定派生自 root，读取时忽略并丢弃这两个遗留键。
+  const cleaned = { ...raw }
+  delete cleaned.globalDir
+  delete cleaned.projectsDir
+  const check = validateSettingsPatch(cleaned, undefined)
   Object.assign(result, check.settings)
   return result
 }
@@ -171,15 +160,6 @@ export function validateSettingsPatch(patch, currentConfig) {
     result[key] = resolved
   }
 
-  const probe = isObject(currentConfig) ? { ...currentConfig, ...result } : { ...result }
-  const roots = resolveRoots(probe)
-  const { root, globalDir, projectsDir } = roots
-  if (samePath(globalDir, root)) throw new Error('全局记忆目录不能与记忆根目录相同')
-  if (samePath(projectsDir, root)) throw new Error('项目记忆目录不能与记忆根目录相同')
-  if (samePath(globalDir, projectsDir)) throw new Error('全局记忆目录与项目记忆目录不能相同')
-  if (isInside(globalDir, projectsDir) || isInside(projectsDir, globalDir)) {
-    throw new Error('全局记忆目录与项目记忆目录不能互相嵌套')
-  }
   return { settings: result }
 }
 
@@ -221,6 +201,17 @@ function sameFileBytes(a, b) {
   } catch {
     return false
   }
+}
+
+function samePath(a, b) {
+  const left = path.resolve(a)
+  const right = path.resolve(b)
+  return process.platform === 'win32' ? left.toLowerCase() === right.toLowerCase() : left === right
+}
+
+function isInside(child, parent) {
+  const relative = path.relative(path.resolve(parent), path.resolve(child))
+  return relative !== '' && !relative.startsWith('..') && !path.isAbsolute(relative)
 }
 
 /**

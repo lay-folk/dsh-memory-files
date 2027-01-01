@@ -230,7 +230,10 @@ function createHarness(options = {}) {
   }
 
   const rpcCalls = []
-  const rpcHandlers = options.handlers || {}
+  const rpcHandlers = Object.assign(
+    { 'memory.watch': () => new Promise(() => {}) },
+    options.handlers || {},
+  )
   const rpc = {
     call(channel, endpoint, payload) {
       rpcCalls.push({ channel, endpoint, payload })
@@ -458,20 +461,38 @@ test('main panel browses global, project and workspace-rule files through RPC', 
   await settle(harness.react)
   assert.ok(textOf(harness.react.lastTree).includes('全局A'), 'clicking a collapsed header should expand the group')
 
-  // expand projects group: every project and its files are always shown, never folded per project
+  // expand projects group: each project title is collapsible/expandable independently
   t = harness.react.lastTree
   const projectsHead = findAll(t, (n) => n.type === 'button' && n.props.className.includes('dmf-group-head') && textOf(n).includes('项目记忆'))[0]
   assert.ok(projectsHead, 'projects group head should exist')
   projectsHead.props.onClick()
   await settle(harness.react)
   t = harness.react.lastTree
-  assert.equal(findAll(t, (n) => n.props && n.props.className === 'dmf-node-toggle').length, 0, 'projects and rules must not have per-project fold toggles')
-  assert.ok(textOf(t).includes('项目一X') && textOf(t).includes('项目二'), 'all project rows and files should be visible')
+  let projectToggles = findAll(t, (n) => n.type === 'button' && String(n.props.className || '').includes('dmf-node-toggle') && textOf(n).includes('项目'))
+  assert.equal(projectToggles.length, 2, 'each project title should be a collapse toggle')
+  assert.equal(projectToggles[0].props['aria-expanded'], 'false', 'project nodes start collapsed')
+  assert.ok(textOf(t).includes('项目一') && textOf(t).includes('项目二'), 'both project titles should be visible')
+  assert.ok(!textOf(t).includes('项目一X'), 'collapsed project hides its entries')
+  projectToggles[0].props.onClick()
+  await settle(harness.react)
+  t = harness.react.lastTree
+  assert.ok(textOf(t).includes('项目一X'), 'clicking project title expands its files')
+  projectToggles = findAll(t, (n) => n.type === 'button' && String(n.props.className || '').includes('dmf-node-toggle') && textOf(n).includes('项目'))
+  assert.equal(projectToggles[0].props['aria-expanded'], 'true')
+  assert.equal(projectToggles[1].props['aria-expanded'], 'false', 'other project remains collapsed')
+  projectToggles[0].props.onClick()
+  await settle(harness.react)
+  t = harness.react.lastTree
+  assert.ok(!textOf(t).includes('项目一X'), 'clicking project title again collapses its files')
+  projectToggles = findAll(t, (n) => n.type === 'button' && String(n.props.className || '').includes('dmf-node-toggle') && textOf(n).includes('项目'))
+  projectToggles[0].props.onClick()
+  await settle(harness.react)
+  t = harness.react.lastTree
   const globalHeadAfterProjects = findAll(t, (n) => n.type === 'button' && n.props.className.includes('dmf-group-head') && textOf(n).includes('项目记忆'))[0]
   assert.equal(globalHeadAfterProjects.props['aria-expanded'], 'true')
-  const projectButton = findAll(t, (n) => n.type === 'button' && textOf(n).includes('项目一'))[0]
-  assert.ok(projectButton, 'project row should exist')
-  projectButton.props.onClick()
+  const projectIndexRow = findAll(t, (n) => n.type === 'button' && textOf(n).includes('MEMORY.md') && textOf(n).includes('索引 · 1 条'))[0]
+  assert.ok(projectIndexRow, 'project MEMORY.md row should appear when expanded')
+  projectIndexRow.props.onClick()
   await settle(harness.react)
   assert.equal(fileRequests[fileRequests.length - 1].kind, 'project-index')
   assert.equal(fileRequests[fileRequests.length - 1].slug, 'p1')
@@ -492,12 +513,24 @@ test('main panel browses global, project and workspace-rule files through RPC', 
   rulesHead.props.onClick()
   await settle(harness.react)
   t = harness.react.lastTree
-  assert.equal(findAll(t, (n) => n.props && n.props.className === 'dmf-node-toggle').length, 0, 'workspace rules must not have per-project fold toggles')
-  assert.equal(findAll(t, (n) => n.type === 'button' && textOf(n).includes('state.json')).length, 2, 'both rule folders should show their files')
+  let ruleToggles = findAll(t, (n) => n.type === 'button' && String(n.props.className || '').includes('dmf-node-toggle') && textOf(n).includes('工作区规则'))
+  assert.equal(ruleToggles.length, 2, 'each rule title should be a collapse toggle')
+  assert.equal(findAll(t, (n) => n.type === 'button' && textOf(n).includes('state.json')).length, 0, 'rule files start collapsed')
+  ruleToggles[0].props.onClick()
+  await settle(harness.react)
+  t = harness.react.lastTree
+  assert.equal(findAll(t, (n) => n.type === 'button' && textOf(n).includes('state.json')).length, 1, 'only expanded rule folder shows its files')
   const lastRulesReq = fileRequests[fileRequests.length - 1]
   assert.equal(lastRulesReq.kind, 'rules-file')
   assert.equal(lastRulesReq.folder, 'p1')
   assert.equal(lastRulesReq.file, 'rules.md')
+  ruleToggles = findAll(t, (n) => n.type === 'button' && String(n.props.className || '').includes('dmf-node-toggle') && textOf(n).includes('工作区规则'))
+  ruleToggles[0].props.onClick()
+  await settle(harness.react)
+  assert.ok(!textOf(harness.react.lastTree).includes('state.json'), 'clicking rule title again collapses its files')
+  ruleToggles = findAll(harness.react.lastTree, (n) => n.type === 'button' && String(n.props.className || '').includes('dmf-node-toggle') && textOf(n).includes('工作区规则'))
+  ruleToggles[0].props.onClick()
+  await settle(harness.react)
 
   // open state.json
   t = harness.react.lastTree
@@ -564,8 +597,13 @@ test('settings form saves with keep decision and moves sidebar entry top to bott
   assert.match(textOf(t), /注入与自动同步/)
   assert.match(textOf(t), /侧边栏入口/)
   assert.ok(findInput(t, 'dmf-setting-root'), 'root input should exist')
-  assert.ok(findInput(t, 'dmf-setting-globalDir'), 'globalDir input should exist')
-  assert.ok(findInput(t, 'dmf-setting-projectsDir'), 'projectsDir input should exist')
+  assert.equal(findInput(t, 'dmf-setting-globalDir'), null, 'globalDir is derived from root and no longer editable')
+  assert.equal(findInput(t, 'dmf-setting-projectsDir'), null, 'projectsDir is derived from root and no longer editable')
+  const readonlyPaths = findAll(t, (n) => n.type === 'code' && String(n.props.className || '').includes('dmf-path-readonly'))
+  assert.equal(readonlyPaths.length, 3, 'derived global/projects/workspace-rules paths should be shown read-only')
+  assert.ok(readonlyPaths.some((node) => textOf(node).includes('E:\\DSH\\memory\\global')))
+  assert.ok(readonlyPaths.some((node) => textOf(node).includes('E:\\DSH\\memory\\projects')))
+  assert.ok(readonlyPaths.some((node) => textOf(node).includes('E:\\DSH\\memory\\workspace-rules')))
   assert.match(textOf(t), /上面（全局面板区）/)
   assert.match(textOf(t), /下面（侧边栏底部）/)
 
@@ -745,7 +783,7 @@ test('settings directory fields pick local folders through uiWorkspace.pickDirec
 
   let t = harness.react.lastTree
   let pickButtons = findAll(t, (n) => n.type === 'button' && textOf(n).includes('选择文件夹'))
-  assert.equal(pickButtons.length, 3, 'root/globalDir/projectsDir each get a picker button')
+  assert.equal(pickButtons.length, 1, 'only the single memory root input needs a picker button')
 
   // pick root directory
   pickButtons[0].props.onClick()
@@ -753,29 +791,19 @@ test('settings directory fields pick local folders through uiWorkspace.pickDirec
   t = harness.react.lastTree
   assert.equal(picks.length, 1)
   assert.equal(findInput(t, 'dmf-setting-root').props.value, 'E:\\Picked\\memory')
-  assert.equal(findInput(t, 'dmf-setting-globalDir').props.value, '')
-
-  // pick projectsDir directory
-  nextPick = 'E:\\Picked\\projects'
-  pickButtons = findAll(t, (n) => n.type === 'button' && textOf(n).includes('选择文件夹'))
-  pickButtons[2].props.onClick()
-  await settle(harness.react)
-  t = harness.react.lastTree
-  assert.equal(findInput(t, 'dmf-setting-projectsDir').props.value, 'E:\\Picked\\projects')
 
   // canceling the dialog keeps the current value
   nextPick = null
   pickButtons = findAll(t, (n) => n.type === 'button' && textOf(n).includes('选择文件夹'))
-  pickButtons[1].props.onClick()
+  pickButtons[0].props.onClick()
   await settle(harness.react)
   t = harness.react.lastTree
-  assert.equal(findInput(t, 'dmf-setting-globalDir').props.value, '')
   assert.equal(findInput(t, 'dmf-setting-root').props.value, 'E:\\Picked\\memory')
 
   // picker failure shows an error instead of throwing
   failNext = true
   pickButtons = findAll(t, (n) => n.type === 'button' && textOf(n).includes('选择文件夹'))
-  pickButtons[1].props.onClick()
+  pickButtons[0].props.onClick()
   await settle(harness.react)
   t = harness.react.lastTree
   assert.match(textOf(t), /选择文件夹失败：对话框不可用/)
@@ -895,4 +923,140 @@ test('opening the memory panel refreshes the list so newly written memories appe
   head.props.onClick()
   await settle(harness.react)
   assert.match(textOf(harness.react.lastTree), /会话新记忆/)
+})
+
+test('memory panel refreshes automatically when memory.watch reports a file change', async () => {
+  const slots = ['main', 'settings.section', 'settings.section.icon', 'sidebar.panellist', 'sidebar.footer.action']
+  let overview = makeOverview()
+  const watchPayloads = []
+  const watchResolvers = []
+  let overviewCalls = 0
+  const harness = createHarness({
+    declaredSlots: slots,
+    handlers: {
+      'memory.overview': () => { overviewCalls += 1; return overview },
+      'memory.file': (payload) => ({ path: 'E:\\DSH\\memory\\' + (payload.file || 'MEMORY.md'), size: 10, mtimeMs: 1700000000000, content: '# ' + payload.kind }),
+      'memory.watch': (payload) => {
+        watchPayloads.push(payload)
+        return new Promise((resolve) => watchResolvers.push(resolve))
+      },
+    },
+  })
+  harness.moduleExports.apply(harness.ctx)
+  assert.equal(harness.rpcCalls.filter((c) => c.endpoint === 'memory.watch').length, 0, 'watch loop must only start when a panel mounts')
+
+  const Panel = harness.entries('main')[0].component
+  const overviewBeforeMount = overviewCalls
+  renderApp(harness, Panel)
+  await settle(harness.react)
+
+  assert.ok(overviewCalls > overviewBeforeMount, 'mount loads a fresh overview')
+  const overviewAfterMount = overviewCalls
+  assert.equal(watchPayloads.length, 1, 'watch loop starts with one long-poll')
+  assert.equal(watchPayloads[0].since, null)
+  assert.equal(watchPayloads[0].timeoutMs, 20000)
+
+  // initial version handshake: no refresh, continue polling with the returned version
+  watchResolvers.shift()({ version: 7, changed: false })
+  await settle(harness.react)
+  assert.equal(watchPayloads.length, 2)
+  assert.equal(watchPayloads[1].since, 7)
+  assert.equal(overviewCalls, overviewAfterMount, 'version handshake without change must not refresh')
+
+  // new memory file written by a session: watcher reports change; list refreshes silently
+  overview = makeOverview({
+    global: Object.assign({}, overview.global, {
+      entries: overview.global.entries.concat([{ file: 'live.md', name: 'live', title: '会话新写入记忆', description: 'live' }]),
+    }),
+  })
+  watchResolvers.shift()({ version: 8, changed: true })
+  await settle(harness.react)
+
+  assert.equal(overviewCalls, overviewAfterMount + 1, 'change event triggers overview refresh')
+  assert.equal(watchPayloads[watchPayloads.length - 1].since, 8, 'polling continues from new version')
+  const head = findAll(harness.react.lastTree, (n) => n.type === 'button' && String(n.props.className || '').includes('dmf-group-head') && textOf(n).includes('全局记忆'))[0]
+  head.props.onClick()
+  await settle(harness.react)
+  assert.match(textOf(harness.react.lastTree), /会话新写入记忆/, 'newly written memory appears without reopening the panel')
+})
+
+test('memory panel deletes entry files only after confirmation and falls back to the index', async () => {
+  const slots = ['main', 'settings.section', 'settings.section.icon', 'sidebar.panellist', 'sidebar.footer.action']
+  let overview = makeOverview()
+  const deleteCalls = []
+  const fileRequests = []
+  let overviewCalls = 0
+  const harness = createHarness({
+    declaredSlots: slots,
+    handlers: {
+      'memory.overview': () => { overviewCalls += 1; return overview },
+      'memory.file': (payload) => {
+        fileRequests.push(payload)
+        return {
+          path: 'E:\\DSH\\memory\\' + (payload.kind === 'global-entry' ? 'global\\' + payload.file : 'global\\MEMORY.md'),
+          size: 10, mtimeMs: 1700000000000, content: '# content ' + payload.kind + ' ' + (payload.file || ''),
+        }
+      },
+      'memory.file.delete': (payload) => {
+        deleteCalls.push(payload)
+        overview = makeOverview({
+          global: Object.assign({}, overview.global, {
+            entries: overview.global.entries.filter((entry) => entry.file !== payload.file),
+          }),
+        })
+        return { deleted: true, kind: payload.kind, file: payload.file }
+      },
+    },
+  })
+  harness.moduleExports.apply(harness.ctx)
+  const Panel = harness.entries('main')[0].component
+  renderApp(harness, Panel)
+  await settle(harness.react)
+
+  // index selected initially: index files are not deletable
+  let head = findAll(harness.react.lastTree, (n) => n.type === 'button' && String(n.props.className || '').includes('dmf-group-head') && textOf(n).includes('全局记忆'))[0]
+  head.props.onClick()
+  await settle(harness.react)
+  assert.equal(findButton(harness.react.lastTree, '删除'), null, 'MEMORY.md index must not show a delete button')
+
+  // select global entry a.md
+  let entryBtn = findAll(harness.react.lastTree, (n) => n.type === 'button' && textOf(n).includes('全局A'))[0]
+  assert.ok(entryBtn, 'global entry row should exist')
+  entryBtn.props.onClick()
+  await settle(harness.react)
+  assert.deepEqual(fileRequests[fileRequests.length - 1], { kind: 'global-entry', file: 'a.md' })
+  assert.ok(findButton(harness.react.lastTree, '删除'), 'entry file should expose delete next to edit')
+
+  // deleting while editing is unavailable
+  findButton(harness.react.lastTree, '编辑').props.onClick()
+  await settle(harness.react)
+  assert.equal(findButton(harness.react.lastTree, '删除'), null, 'delete is hidden while editing')
+  findButton(harness.react.lastTree, '取消').props.onClick()
+  await settle(harness.react)
+
+  // open confirmation and cancel: nothing deleted
+  findButton(harness.react.lastTree, '删除').props.onClick()
+  await settle(harness.react)
+  let dialog = findAll(harness.react.lastTree, (n) => n.props && n.props.role === 'dialog')[0]
+  assert.ok(dialog, 'delete confirmation dialog should open')
+  assert.match(textOf(dialog), /确认删除记忆文件？/)
+  assert.match(textOf(dialog), /global\\a\.md/)
+  assert.match(textOf(dialog), /此操作不可撤销/)
+  findButton(dialog, '取消').props.onClick()
+  await settle(harness.react)
+  assert.equal(deleteCalls.length, 0)
+  assert.equal(findAll(harness.react.lastTree, (n) => n.props && n.props.role === 'dialog').length, 0)
+
+  // confirm delete: RPC called, overview refreshed, selection falls back to global index
+  findButton(harness.react.lastTree, '删除').props.onClick()
+  await settle(harness.react)
+  dialog = findAll(harness.react.lastTree, (n) => n.props && n.props.role === 'dialog')[0]
+  const callsBeforeConfirm = overviewCalls
+  findButton(dialog, '确认删除').props.onClick()
+  await settle(harness.react)
+  assert.deepEqual(deleteCalls, [{ kind: 'global-entry', file: 'a.md' }])
+  assert.ok(overviewCalls > callsBeforeConfirm, 'overview refreshed after deletion')
+  assert.deepEqual(fileRequests[fileRequests.length - 1], { kind: 'global-index' })
+  assert.ok(!textOf(harness.react.lastTree).includes('全局A'), 'deleted entry disappears from the list')
+  assert.equal(findAll(harness.react.lastTree, (n) => n.props && n.props.role === 'dialog').length, 0)
 })

@@ -1865,6 +1865,149 @@ function saveMemoryFile(config, payload = {}) {
   return { ...readMemoryFile(config, payload), saved: true, changed, rulesSynced }
 }
 
+function deleteMemoryFile(config, payload = {}) {
+  const roots = resolveRoots(config)
+  const target = resolveMemoryFileTarget(roots, payload)
+  if (target.kind !== 'global-entry' && target.kind !== 'project-entry') {
+    throw new Error('仅支持删除全局记忆或项目记忆条目文件')
+  }
+  if (!fs.existsSync(target.filePath)) throw new Error(`文件不存在：${target.display}`)
+  if (!fs.statSync(target.filePath).isFile()) throw new Error('目标不是文件')
+  const targetDir = path.dirname(target.filePath)
+  const indexFile = path.join(targetDir, 'MEMORY.md')
+  fs.unlinkSync(target.filePath)
+  let indexUpdated = false
+  if (fs.existsSync(indexFile)) {
+    const scope = target.kind === 'global-entry' ? 'global' : 'project'
+    indexUpdated = updateIndex(indexFile, scope, target.file, '', '', 'remove').changed
+  }
+  let rulesSynced = []
+  if (target.kind === 'global-entry') {
+    rulesSynced = refreshRulesAfterImport(config, roots, { scope: 'global' })
+  } else {
+    const project = scanProjectDirs(roots).find((item) => item.slug === payload?.slug)
+    if (project) rulesSynced = refreshRulesAfterImport(config, roots, { scope: 'project', project })
+  }
+  return { deleted: true, kind: target.kind, file: target.file, path: target.filePath, indexUpdated, rulesSynced }
+}
+
+function collectWatchSignature(root) {
+  const files = []
+  const walk = (dir) => {
+    let entries = []
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }) } catch { return }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name)
+      if (entry.isDirectory()) walk(full)
+      else if (entry.isFile() && /\.(md|json)$/i.test(entry.name)) {
+        try {
+          const stat = fs.statSync(full)
+          files.push(`${path.relative(root, full)}:${stat.size}:${stat.mtimeMs}`)
+        } catch { /* ignore transient files */ }
+      }
+    }
+  }
+  walk(root)
+  return files.sort().join('|')
+}
+
+function createMemoryWatchHub(liveConfig, log) {
+  let version = 1
+  let closed = false
+  let watcher = null
+  let pollTimer = null
+  let debounceTimer = null
+  const waiters = new Set()
+
+  const wakeAll = () => {
+    for (const wake of [...waiters]) wake()
+  }
+  const fire = () => {
+    if (closed) return
+    if (debounceTimer) clearTimeout(debounceTimer)
+    debounceTimer = setTimeout(() => {
+      debounceTimer = null
+      if (closed) return
+      version += 1
+      wakeAll()
+    }, 120)
+  }
+  const stopWatching = () => {
+    if (watcher) {
+      try { watcher.close() } catch { /* ignore */ }
+      watcher = null
+    }
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = null }
+    if (debounceTimer) { clearTimeout(debounceTimer); debounceTimer = null }
+  }
+  const attach = () => {
+    stopWatching()
+    if (closed) return
+    const root = resolveRoots(liveConfig).root
+    try {
+      ensureDir(root)
+      watcher = fs.watch(root, { recursive: true }, (_event, fileName) => {
+        const name = typeof fileName === 'string' ? fileName : String(fileName ?? '')
+        if (/\.tmp-|\d+\.tmp$/i.test(name)) return
+        fire()
+      })
+      watcher.on('error', (error) => {
+        try { log?.('memory watcher error: ' + (error?.message || String(error))) } catch { /* ignore */ }
+        if (!closed) attach()
+      })
+    } catch {
+      // 某些平台不支持递归 fs.watch 时退化为低频扫描，仍只在内容变化时推送。
+      let lastSignature = collectWatchSignature(root)
+      pollTimer = setInterval(() => {
+        if (closed) return
+        const nextSignature = collectWatchSignature(root)
+        if (nextSignature !== lastSignature) {
+          lastSignature = nextSignature
+          fire()
+        }
+      }, 800)
+    }
+  }
+  const wait = (since, timeoutMs, signal) => {
+    if (typeof since !== 'number' || !Number.isFinite(since)) return Promise.resolve({ version, changed: false })
+    if (since !== version) return Promise.resolve({ version, changed: true })
+    return new Promise((resolve) => {
+      let settled = false
+      const finish = (changed) => {
+        if (settled) return
+        settled = true
+        if (timer) clearTimeout(timer)
+        try { signal?.removeEventListener?.('abort', onAbort) } catch { /* ignore */ }
+        waiters.delete(wake)
+        resolve({ version, changed: Boolean(changed) && version !== since })
+      }
+      const wake = () => finish(true)
+      const onAbort = () => finish(false)
+      const timeout = Number.isFinite(timeoutMs) ? Math.min(30000, Math.max(1000, Math.floor(timeoutMs))) : 20000
+      const timer = setTimeout(() => finish(false), timeout)
+      waiters.add(wake)
+      if (signal?.aborted) finish(false)
+      else {
+        try { signal?.addEventListener?.('abort', onAbort, { once: true }) } catch { /* ignore */ }
+      }
+    })
+  }
+  const reconfigure = () => {
+    if (closed) return
+    version += 1
+    wakeAll()
+    attach()
+  }
+  const dispose = () => {
+    closed = true
+    stopWatching()
+    wakeAll()
+    waiters.clear()
+  }
+  attach()
+  return { wait, reconfigure, dispose, status: () => ({ version }) }
+}
+
 function saveMemorySettings(liveConfig, state, payload = {}) {
   if (!isObject(payload?.settings)) throw new Error('缺少 settings')
   const decision = payload?.decision
@@ -2309,13 +2452,19 @@ function runMemoryImport(liveConfig, payload = {}) {
   }
 }
 
-async function handleMemoryRpc(liveConfig, state, endpoint, payload) {
+async function handleMemoryRpc(liveConfig, state, endpoint, payload, signal) {
   try {
     if (endpoint === 'memory.overview') {
       return okResult(buildOverview(liveConfig, { settingsFile: state.settingsFile, loadError: state.loadError }))
     }
     if (endpoint === 'memory.file') return okResult(readMemoryFile(liveConfig, payload))
     if (endpoint === 'memory.file.save') return okResult(saveMemoryFile(liveConfig, payload))
+    if (endpoint === 'memory.file.delete') return okResult(deleteMemoryFile(liveConfig, payload))
+    if (endpoint === 'memory.watch') {
+      const hub = state?.watchHub
+      if (!hub) return okResult({ version: 0, changed: false })
+      return okResult(await hub.wait(payload?.since, payload?.timeoutMs, signal))
+    }
     if (endpoint === 'memory.settings.save') return okResult(saveMemorySettings(liveConfig, state, payload))
     if (endpoint === 'memory.import.sources') return okResult(detectImportSources())
     if (endpoint === 'memory.import.scan') return okResult(scanImportSource(payload?.dir))
@@ -2343,6 +2492,11 @@ export function apply(ctx, config) {
 
   ctx.effect(() => {
     const disposers = []
+    const watchHub = createMemoryWatchHub(liveConfig, (message) => {
+      try { ctx.logger?.warn?.(message) } catch { /* optional logger */ }
+    })
+    state.watchHub = watchHub
+    disposers.push(() => watchHub.dispose())
     disposers.push(ctx.systemPrompt.section({
       name: SECTION_NAME,
       order: SECTION_ORDER,
@@ -2369,7 +2523,11 @@ export function apply(ctx, config) {
     if (ctx.webServer || typeof ctx.connection?.rpc?.handle === 'function') {
       try {
         disposers.push(installMemoryRpc(ctx, {
-          handler: (endpoint, payload) => handleMemoryRpc(liveConfig, state, endpoint, payload),
+          handler: async (endpoint, payload, signal) => {
+            const result = await handleMemoryRpc(liveConfig, state, endpoint, payload, signal)
+            if (endpoint === 'memory.settings.save' && result?.ok && result.value?.saved) watchHub.reconfigure()
+            return result
+          },
         }))
       } catch { /* RPC optional in non-web hosts */ }
     }
@@ -2400,6 +2558,8 @@ export const __test__ = {
   buildOverview,
   readMemoryFile,
   saveMemoryFile,
+  deleteMemoryFile,
+  createMemoryWatchHub,
   saveMemorySettings,
   handleMemoryRpc,
   autoSyncAfterMutation,

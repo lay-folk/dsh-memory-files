@@ -240,8 +240,6 @@
         var s = settings || {};
         return {
           root: typeof s.root === 'string' ? s.root : '',
-          globalDir: typeof s.globalDir === 'string' ? s.globalDir : '',
-          projectsDir: typeof s.projectsDir === 'string' ? s.projectsDir : '',
           inject: s.inject !== false,
           workspaceRules: s.workspaceRules !== false,
           autoSync: s.autoSync === true,
@@ -529,14 +527,16 @@
 
           h('section', { className: 'dmf-card' },
             h('div', { className: 'dmf-card-title' }, '记忆目录'),
-            h('div', { className: 'dmf-card-desc' }, '所有记忆文件都以 Markdown 保存。修改目录后点击“保存设置”；若旧目录中存在记忆文件，会先询问是否迁移。'),
+            h('div', { className: 'dmf-card-desc' }, '所有记忆文件都以 Markdown 保存。只需指定一个记忆根目录，全局记忆、项目记忆与工作区规则固定保存在其下的独立子目录中；修改目录后点击“保存设置”，若旧目录中存在记忆文件，会先询问是否整体迁移。'),
             pathField('root', '记忆根目录', '留空使用默认位置。当前生效：' + (roots.root || '—'), '留空使用默认根目录'),
-            pathField('globalDir', '全局记忆目录', '留空则使用 <记忆根目录>/global。当前生效：' + (roots.globalDir || '—'), '留空使用 <记忆根目录>/global'),
-            pathField('projectsDir', '项目记忆目录', '留空则使用 <记忆根目录>/projects。当前生效：' + (roots.projectsDir || '—'), '留空使用 <记忆根目录>/projects'),
-            h('div', { className: 'dmf-field' },
-              h('span', { className: 'dmf-label' }, '工作区规则目录（随记忆根目录）'),
-              h('code', { className: 'dmf-path-readonly' }, roots.workspaceRulesDir || '—'),
-              h('div', { className: 'dmf-field-help' }, '每个工作区按工作区 ID 在此目录下独立保存 rules.md 与 state.json，不放入项目记忆目录。')
+            h('div', { className: 'dmf-derived-dirs' },
+              h('div', { className: 'dmf-field' },
+                h('span', { className: 'dmf-label' }, '自动派生的子目录（随根目录）'),
+                h('code', { className: 'dmf-path-readonly' }, '全局记忆：' + (roots.globalDir || '—')),
+                h('code', { className: 'dmf-path-readonly' }, '项目记忆：' + (roots.projectsDir || '—')),
+                h('code', { className: 'dmf-path-readonly' }, '工作区规则：' + (roots.workspaceRulesDir || '—')),
+                h('div', { className: 'dmf-field-help' }, '三组数据始终保存在根目录下的 global、projects、workspace-rules 子目录中；每个工作区按工作区 ID 在 workspace-rules 下独立保存 rules.md 与 state.json。切换根目录时三类数据会一起迁移。')
+              )
             )
           ),
 
@@ -1006,38 +1006,66 @@
         var collapsedState = useState({ global: true, projects: true, rules: true });
         var collapsed = collapsedState[0];
         var setCollapsed = collapsedState[1];
+        var expandedProjectsState = useState({});
+        var expandedProjects = expandedProjectsState[0];
+        var setExpandedProjects = expandedProjectsState[1];
+        var expandedRulesState = useState({});
+        var expandedRules = expandedRulesState[0];
+        var setExpandedRules = expandedRulesState[1];
+        var deleteState = useState({ open: false, busy: false, error: null });
+        var deleting = deleteState[0];
+        var setDeleting = deleteState[1];
         function toggleGroup(key) {
           var next = Object.assign({}, collapsed);
           next[key] = !next[key];
           setCollapsed(next);
         }
+        function toggleProject(slug) {
+          setExpandedProjects(function (prev) {
+            var next = Object.assign({}, prev);
+            next[slug] = !next[slug];
+            return next;
+          });
+        }
+        function toggleRule(folder) {
+          setExpandedRules(function (prev) {
+            var next = Object.assign({}, prev);
+            next[folder] = !next[folder];
+            return next;
+          });
+        }
 
         useEffect(function () {
           refreshOverview().catch(function () { /* surfaced via store.error */ });
-          var canListen = typeof window !== 'undefined' && window && typeof window.addEventListener === 'function' &&
-            typeof document !== 'undefined' && document && typeof document.addEventListener === 'function';
-          if (!canListen) return;
-          var lastRefresh = Date.now();
-          var checkVisible = function () {
-            var node = rootRef.current;
-            if (!node || !node.isConnected) return;
-            if (document.visibilityState && document.visibilityState !== 'visible') return;
-            var rect = node.getBoundingClientRect();
-            if (rect.width <= 0 || rect.height <= 0) return;
-            if (store.state.loading) return;
-            var now = Date.now();
-            if (now - lastRefresh < 800) return;
-            lastRefresh = now;
-            refreshOverview({ silent: true }).catch(function () { /* surfaced via store.error */ });
-          };
-          var timer = setInterval(checkVisible, 1200);
-          var onVisible = function () { checkVisible(); };
-          document.addEventListener('visibilitychange', onVisible);
-          window.addEventListener('focus', onVisible);
+          // 仅当宿主监听到记忆目录发生新增/删除/变更时触发刷新（长轮询，不再定时轮询）。
+          var stopped = false;
+          var watchVersion = null;
+          var timer = null;
+          function scheduleRetry() {
+            if (stopped) return;
+            timer = setTimeout(watchLoop, 2500);
+          }
+          function watchLoop() {
+            if (stopped) return;
+            rpcCall('memory.watch', { since: watchVersion, timeoutMs: 20000 })
+              .then(unwrapRpc)
+              .then(function (value) {
+                if (stopped) return;
+                var changed = watchVersion !== null && !!(value && value.changed);
+                if (value && typeof value.version === 'number') watchVersion = value.version;
+                if (!changed) { watchLoop(); return; }
+                refreshOverview({ silent: true })
+                  .then(function () {
+                    if (stopped) return;
+                    setTick(function (v) { return v + 1; });
+                    watchLoop();
+                  }, scheduleRetry);
+              }, scheduleRetry);
+          }
+          watchLoop();
           return function () {
-            clearInterval(timer);
-            document.removeEventListener('visibilitychange', onVisible);
-            window.removeEventListener('focus', onVisible);
+            stopped = true;
+            if (timer) clearTimeout(timer);
           };
         }, []);
 
@@ -1060,6 +1088,24 @@
             setFile({ loading: false, error: errorText(err), data: null });
           });
         }, [selKey, tick]);
+
+        // 记忆文件被删除（本面板删除或外部删除）后，选中项回退到所属索引，避免继续读取已不存在的文件。
+        useEffect(function () {
+          var latest = store.state.overview;
+          if (!latest || !sel) return;
+          if (sel.type === 'global' && sel.file !== 'MEMORY.md') {
+            var globalEntries = (latest.global && Array.isArray(latest.global.entries)) ? latest.global.entries : [];
+            if (!globalEntries.some(function (entry) { return entry.file === sel.file; })) {
+              setSel({ type: 'global', file: 'MEMORY.md' });
+            }
+          } else if (sel.type === 'project' && sel.file !== 'MEMORY.md') {
+            var project = (Array.isArray(latest.projects) ? latest.projects : []).filter(function (p) { return p.slug === sel.slug; })[0];
+            var entries = project && Array.isArray(project.entries) ? project.entries : [];
+            if (!project || !entries.some(function (entry) { return entry.file === sel.file; })) {
+              setSel(project ? { type: 'project', slug: sel.slug, file: 'MEMORY.md' } : { type: 'global', file: 'MEMORY.md' });
+            }
+          }
+        }, [store.state.overview]);
 
         if (!overview) {
           return h('div', { className: 'dmf-main', ref: rootRef },
@@ -1190,40 +1236,45 @@
                   ? h('div', { className: 'dmf-side-empty' }, '暂无项目记忆')
                   : projects.map(function (project) {
                       var selected = !!(sel && sel.type === 'project' && sel.slug === project.slug);
+                      var nodeExpanded = !!expandedProjects[project.slug];
                       var entries = Array.isArray(project.entries) ? project.entries : [];
                       var nodeTitle = project.title || project.slug;
                       return h('div', { key: project.slug, className: 'dmf-tree-item' },
                         h('div', { className: 'dmf-project-line' },
                           h('button', {
                             type: 'button',
-                            className: 'dmf-project-row' + (selected ? ' is-active' : ''),
-                            title: (project.mainDirectory || project.slug) + '\n' + project.slug,
-                            onClick: function () { selectProject(project); },
+                            className: 'dmf-project-row dmf-node-toggle' + (selected ? ' is-active' : ''),
+                            'aria-expanded': nodeExpanded ? 'true' : 'false',
+                            title: (nodeExpanded ? '点击折叠' : '点击展开') + '\n' + (project.mainDirectory || project.slug) + '\n' + project.slug,
+                            onClick: function () { toggleProject(project.slug); },
                           },
+                            h('span', { className: 'dmf-group-caret dmf-node-caret', 'aria-hidden': 'true' }, nodeExpanded ? '▾' : '▸'),
                             h('span', { className: 'dmf-project-main' },
                               h('span', { className: 'dmf-project-title' }, nodeTitle),
                               h('span', { className: 'dmf-project-sub' }, entries.length + ' 条记忆' + (project.workspaceId ? '' : ' · 旧目录'))
                             )
                           )
                         ),
-                        h('div', { className: 'dmf-sub-files' },
-                          h(FileRow, {
-                            label: 'MEMORY.md',
-                            subtitle: '索引 · ' + entries.length + ' 条',
-                            active: !!(sel && sel.type === 'project' && sel.slug === project.slug && sel.file === 'MEMORY.md'),
-                            onClick: function () { setSel({ type: 'project', slug: project.slug, file: 'MEMORY.md' }); },
-                          }),
-                          entries.map(function (entry) {
-                            return h(FileRow, {
-                              key: entry.file,
-                              label: entry.title || entry.name || entry.file,
-                              subtitle: entry.file + (entry.description ? ' · ' + entry.description : ''),
-                              title: entry.file + '\n' + (entry.description || ''),
-                              active: !!(sel && sel.type === 'project' && sel.slug === project.slug && sel.file === entry.file),
-                              onClick: function () { setSel({ type: 'project', slug: project.slug, file: entry.file }); },
-                            });
-                          })
-                        )
+                        nodeExpanded
+                          ? h('div', { className: 'dmf-sub-files' },
+                              h(FileRow, {
+                                label: 'MEMORY.md',
+                                subtitle: '索引 · ' + entries.length + ' 条',
+                                active: !!(sel && sel.type === 'project' && sel.slug === project.slug && sel.file === 'MEMORY.md'),
+                                onClick: function () { setSel({ type: 'project', slug: project.slug, file: 'MEMORY.md' }); },
+                              }),
+                              entries.map(function (entry) {
+                                return h(FileRow, {
+                                  key: entry.file,
+                                  label: entry.title || entry.name || entry.file,
+                                  subtitle: entry.file + (entry.description ? ' · ' + entry.description : ''),
+                                  title: entry.file + '\n' + (entry.description || ''),
+                                  active: !!(sel && sel.type === 'project' && sel.slug === project.slug && sel.file === entry.file),
+                                  onClick: function () { setSel({ type: 'project', slug: project.slug, file: entry.file }); },
+                                });
+                              })
+                            )
+                          : null
                       );
                     })
               )
@@ -1236,35 +1287,40 @@
                   ? h('div', { className: 'dmf-side-empty' }, '暂无工作区规则')
                   : rules.map(function (rule) {
                       var selected = !!(sel && sel.type === 'rules' && sel.folder === rule.folder);
+                      var nodeExpanded = !!expandedRules[rule.folder];
                       var nodeTitle = rule.title || rule.folder;
                       return h('div', { key: rule.folder, className: 'dmf-tree-item' },
                         h('div', { className: 'dmf-project-line' },
                           h('button', {
                             type: 'button',
-                            className: 'dmf-project-row' + (selected ? ' is-active' : ''),
-                            title: (rule.mainDirectory || rule.folder) + '\n' + rule.folder,
-                            onClick: function () { selectRule(rule); },
+                            className: 'dmf-project-row dmf-node-toggle' + (selected ? ' is-active' : ''),
+                            'aria-expanded': nodeExpanded ? 'true' : 'false',
+                            title: (nodeExpanded ? '点击折叠' : '点击展开') + '\n' + (rule.mainDirectory || rule.folder) + '\n' + rule.folder,
+                            onClick: function () { toggleRule(rule.folder); },
                           },
+                            h('span', { className: 'dmf-group-caret dmf-node-caret', 'aria-hidden': 'true' }, nodeExpanded ? '▾' : '▸'),
                             h('span', { className: 'dmf-project-main' },
                               h('span', { className: 'dmf-project-title' }, nodeTitle),
                               h('span', { className: 'dmf-project-sub' }, (rule.total || 0) + ' 条（全局 ' + (rule.totalGlobal || 0) + ' / 项目 ' + (rule.totalProject || 0) + '）')
                             )
                           )
                         ),
-                        h('div', { className: 'dmf-sub-files' },
-                          h(FileRow, {
-                            label: 'rules.md',
-                            subtitle: '工作区强制规则',
-                            active: !!(sel && sel.type === 'rules' && sel.folder === rule.folder && sel.file === 'rules.md'),
-                            onClick: function () { setSel({ type: 'rules', folder: rule.folder, file: 'rules.md' }); },
-                          }),
-                          h(FileRow, {
-                            label: 'state.json',
-                            subtitle: '规则状态记录',
-                            active: !!(sel && sel.type === 'rules' && sel.folder === rule.folder && sel.file === 'state.json'),
-                            onClick: function () { setSel({ type: 'rules', folder: rule.folder, file: 'state.json' }); },
-                          })
-                        )
+                        nodeExpanded
+                          ? h('div', { className: 'dmf-sub-files' },
+                              h(FileRow, {
+                                label: 'rules.md',
+                                subtitle: '工作区强制规则',
+                                active: !!(sel && sel.type === 'rules' && sel.folder === rule.folder && sel.file === 'rules.md'),
+                                onClick: function () { setSel({ type: 'rules', folder: rule.folder, file: 'rules.md' }); },
+                              }),
+                              h(FileRow, {
+                                label: 'state.json',
+                                subtitle: '规则状态记录',
+                                active: !!(sel && sel.type === 'rules' && sel.folder === rule.folder && sel.file === 'state.json'),
+                                onClick: function () { setSel({ type: 'rules', folder: rule.folder, file: 'state.json' }); },
+                              })
+                            )
+                          : null
                       );
                     })
               )
@@ -1284,6 +1340,8 @@
         }
 
         var canEdit = !!(sel && file.data && !file.data.truncated && !(sel.type === 'rules' && sel.file === 'state.json') && file.data.editable !== false);
+        var canDelete = !!(sel && file.data &&
+          ((sel.type === 'global' && sel.file !== 'MEMORY.md') || (sel.type === 'project' && sel.file !== 'MEMORY.md')));
         var beginEdit = function () {
           if (!canEdit || !file.data) return;
           setEdit({ active: true, text: file.data.content || '', saving: false, error: null, notice: '' });
@@ -1291,6 +1349,30 @@
         var cancelEdit = function () {
           if (edit.saving) return;
           setEdit({ active: false, text: '', saving: false, error: null, notice: '' });
+        };
+        var beginDelete = function () {
+          if (!canDelete || deleting.busy) return;
+          setDeleting({ open: true, busy: false, error: null });
+        };
+        var cancelDelete = function () {
+          if (deleting.busy) return;
+          setDeleting({ open: false, busy: false, error: null });
+        };
+        var confirmDelete = function () {
+          if (!canDelete || deleting.busy) return;
+          var target = sel;
+          var payload = toFilePayload(target);
+          if (!payload) return;
+          setDeleting({ open: true, busy: true, error: null });
+          rpcCall('memory.file.delete', payload).then(unwrapRpc).then(function () {
+            setDeleting({ open: false, busy: false, error: null });
+            setEdit({ active: false, text: '', saving: false, error: null, notice: '' });
+            if (target.type === 'project') setSel({ type: 'project', slug: target.slug, file: 'MEMORY.md' });
+            else setSel({ type: 'global', file: 'MEMORY.md' });
+            refreshOverview().catch(function () { /* surfaced via store.error */ });
+          }, function (err) {
+            setDeleting({ open: true, busy: false, error: errorText(err) });
+          });
         };
         var saveEdit = function () {
           if (!sel || !file.data || edit.saving) return;
@@ -1388,11 +1470,33 @@
                 disabled: !canEdit,
                 title: canEdit ? '编辑文件内容' : (file.data && file.data.truncated ? '文件过长，请在磁盘上编辑' : '当前文件不可编辑'),
                 onClick: beginEdit,
-              }, '编辑')
+              }, '编辑'),
+              (edit.active || !canDelete) ? null : h('button', {
+                type: 'button', className: 'dmf-btn dmf-btn-ghost dmf-btn-small dmf-btn-danger',
+                title: '删除这个记忆文件',
+                onClick: beginDelete,
+              }, '删除')
             )
           ),
           previewContent
         );
+
+        var deleteModal = deleting.open
+          ? h('div', { className: 'dmf-modal-backdrop', role: 'presentation' },
+              h('div', { className: 'dmf-modal', role: 'dialog', 'aria-modal': 'true', 'aria-label': '删除记忆文件' },
+                h('div', { className: 'dmf-modal-title' }, '确认删除记忆文件？'),
+                h('div', { className: 'dmf-modal-desc' },
+                  '将删除文件 ', h('code', { className: 'dmf-modal-path' }, (file.data && file.data.path) || (sel && sel.file) || ''),
+                  '，并从索引中移除对应条目。此操作不可撤销，删除后不能恢复。'
+                ),
+                deleting.error ? h('div', { className: 'dmf-banner is-error' }, h('span', null, '删除失败：' + deleting.error)) : null,
+                h('div', { className: 'dmf-modal-actions' },
+                  h('button', { type: 'button', className: 'dmf-btn', disabled: deleting.busy, onClick: cancelDelete }, '取消'),
+                  h('button', { type: 'button', className: 'dmf-btn dmf-btn-danger-solid', disabled: deleting.busy, onClick: confirmDelete }, deleting.busy ? '删除中…' : '确认删除')
+                )
+              )
+            )
+          : null;
 
         var settingsPane = h('div', { className: 'dmf-content dmf-content-settings' },
           h(SettingsForm, { embedded: true })
@@ -1422,7 +1526,8 @@
           state.error ? h('div', { className: 'dmf-banner is-error dmf-banner-inline' }, h('span', null, '刷新失败：' + state.error)) : null,
           view === 'settings'
             ? settingsPane
-            : (view === 'import' ? importPane : h('div', { className: 'dmf-body' }, leftColumn, rightPane))
+            : (view === 'import' ? importPane : h('div', { className: 'dmf-body' }, leftColumn, rightPane)),
+          deleteModal
         );
       }
 
@@ -1459,7 +1564,7 @@
         '.dmf-file-row-sub{font-size:11px;line-height:15px;color:var(--dsw-alias-label-tertiary,#7d8290);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
         '.dmf-tree-item{margin-bottom:2px}',
         '.dmf-project-line{display:flex;align-items:stretch;gap:2px;min-width:0}',
-        '.dmf-project-row{display:flex;flex:1 1 auto;width:auto;min-width:0;border:0;background:transparent;text-align:left;font:inherit;color:var(--dsw-alias-label-secondary,#b8bcc4);cursor:pointer;padding:6px 8px;border-radius:6px}',
+        '.dmf-project-row{display:flex;flex:1 1 auto;align-items:center;gap:4px;width:auto;min-width:0;border:0;background:transparent;text-align:left;font:inherit;color:var(--dsw-alias-label-secondary,#b8bcc4);cursor:pointer;padding:6px 8px;border-radius:6px}',
         '.dmf-project-row:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.14));color:var(--dsw-alias-label-primary,#e8e9ed)}',
         '.dmf-project-row.is-active{background:var(--dsw-alias-interactive-bg-active,rgba(128,128,128,.16));color:var(--dsw-alias-label-primary,#f2f3f5)}',
         '.dmf-project-main{display:flex;flex-direction:column;min-width:0;gap:1px}',
@@ -1500,6 +1605,10 @@
         '.dmf-btn-primary:hover:not(:disabled){background:var(--dsw-alias-label-primary,#f2f3f5)}',
         '.dmf-btn-ghost{background:transparent;border-color:transparent;color:var(--dsw-alias-label-secondary,#b8bcc4)}',
         '.dmf-btn-ghost:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.14));color:var(--dsw-alias-label-primary,#e8e9ed)}',
+        '.dmf-btn-danger{color:var(--dsw-alias-state-error-primary,#ff8f8f)}',
+        '.dmf-btn-danger:hover:not(:disabled){background:var(--dsw-alias-state-error-bg,rgba(224,84,84,.12));color:var(--dsw-alias-state-error-primary,#ff8f8f)}',
+        '.dmf-btn-danger-solid{border-color:transparent;background:var(--dsw-alias-state-error-primary,#e05454);color:#fff;font-weight:600}',
+        '.dmf-btn-danger-solid:hover:not(:disabled){filter:brightness(1.08)}',
         '.dmf-btn-small{height:26px;padding:0 8px;font-size:12px}',
         '.dmf-spinner{display:inline-block;width:14px;height:14px;border:2px solid var(--dsw-alias-border-l2,#3a3d45);border-top-color:var(--dsw-alias-label-secondary,#b8bcc4);border-radius:50%;animation:dmf-spin .8s linear infinite;flex:none}',
         '@keyframes dmf-spin{to{transform:rotate(360deg)}}',
@@ -1529,6 +1638,7 @@
         '.dmf-check-body{display:flex;flex-direction:column;gap:2px;min-width:0}',
         '.dmf-check-title{font-size:12.5px;line-height:18px;font-weight:500}',
         '.dmf-path-readonly{display:block;padding:7px 10px;border:1px dashed var(--dsw-alias-border-l2,#3a3d45);border-radius:8px;background:var(--dsw-alias-bg-layer-2,#22252c);font-family:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace;font-size:11.5px;line-height:17px;word-break:break-all;color:var(--dsw-alias-label-secondary,#b8bcc4)}',
+        '.dmf-derived-dirs{display:flex;flex-direction:column;gap:6px;padding:10px 12px;border:1px solid var(--dsw-alias-border-subtle,#2c2f36);border-radius:10px;background:var(--dsw-alias-bg-layer-1,rgba(0,0,0,.12))}',
         '.dmf-seg{display:inline-flex;align-self:flex-start;border:1px solid var(--dsw-alias-border-l2,#3a3d45);border-radius:999px;overflow:hidden;background:var(--dsw-alias-bg-layer-2,#22252c)}',
         '.dmf-seg-btn{appearance:none;border:0;background:transparent;color:var(--dsw-alias-label-secondary,#b8bcc4);font:inherit;font-size:12px;line-height:1;padding:7px 12px;cursor:pointer;white-space:nowrap}',
         '.dmf-seg-btn:hover:not(.is-on){background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.14))}',
@@ -1539,6 +1649,7 @@
         '.dmf-modal{width:min(600px,100%);max-height:calc(100vh - 32px);overflow:auto;padding:16px;border:1px solid var(--dsw-alias-border-l2,#3a3d45);border-radius:12px;background:var(--dsw-alias-bg-layer-3,#20232a);color:var(--dsw-alias-label-primary,#e8e9ed);box-shadow:0 12px 40px rgba(0,0,0,.35);display:flex;flex-direction:column;gap:10px}',
         '.dmf-modal-title{font-size:14px;font-weight:600;line-height:20px}',
         '.dmf-modal-desc{font-size:12.5px;line-height:19px;color:var(--dsw-alias-label-secondary,#b8bcc4)}',
+        '.dmf-modal-path{font-family:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace;font-size:11.5px;word-break:break-all;color:var(--dsw-alias-label-primary,#e8e9ed)}',
         '.dmf-migrate-list{display:flex;flex-direction:column;gap:8px;max-height:280px;overflow:auto}',
         '.dmf-migrate-item{padding:9px 10px;border:1px solid var(--dsw-alias-border-subtle,#2c2f36);border-radius:8px;background:var(--dsw-alias-bg-layer-2,#22252c);display:flex;flex-direction:column;gap:4px}',
         '.dmf-migrate-label{display:flex;align-items:center;justify-content:space-between;gap:8px}',
