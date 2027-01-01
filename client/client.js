@@ -58,6 +58,7 @@
       }
 
       function openMemoryPanel() {
+        refreshOverview().catch(function () { /* surfaced via store.error */ });
         try {
           var layout = lookupService('layout');
           if (layout && typeof layout.selectPanel === 'function') { layout.selectPanel(PANEL_ID); return; }
@@ -104,9 +105,10 @@
         return pair[0];
       }
 
-      function refreshOverview() {
+      function refreshOverview(options) {
+        var silent = !!(options && options.silent);
         var seq = ++store.seq;
-        setStore({ loading: true, error: null });
+        setStore(silent ? { error: null } : { loading: true, error: null });
         return rpcCall('memory.overview', {}).then(function (response) {
           var value = unwrapRpc(response);
           if (seq !== store.seq) return value;
@@ -1000,28 +1002,43 @@
         var edit = editState[0];
         var setEdit = editState[1];
         var fileSeqRef = useRef(0);
+        var rootRef = useRef(null);
         var collapsedState = useState({ global: true, projects: true, rules: true });
         var collapsed = collapsedState[0];
         var setCollapsed = collapsedState[1];
-        var nodeFoldedState = useState({});
-        var nodeFolded = nodeFoldedState[0];
-        var setNodeFolded = nodeFoldedState[1];
         function toggleGroup(key) {
           var next = Object.assign({}, collapsed);
           next[key] = !next[key];
           setCollapsed(next);
         }
-        function toggleNode(key) {
-          setNodeFolded(function (prev) {
-            var next = Object.assign({}, prev || {});
-            if (next[key]) delete next[key];
-            else next[key] = true;
-            return next;
-          });
-        }
 
         useEffect(function () {
-          ensureOverviewLoaded();
+          refreshOverview().catch(function () { /* surfaced via store.error */ });
+          var canListen = typeof window !== 'undefined' && window && typeof window.addEventListener === 'function' &&
+            typeof document !== 'undefined' && document && typeof document.addEventListener === 'function';
+          if (!canListen) return;
+          var lastRefresh = Date.now();
+          var checkVisible = function () {
+            var node = rootRef.current;
+            if (!node || !node.isConnected) return;
+            if (document.visibilityState && document.visibilityState !== 'visible') return;
+            var rect = node.getBoundingClientRect();
+            if (rect.width <= 0 || rect.height <= 0) return;
+            if (store.state.loading) return;
+            var now = Date.now();
+            if (now - lastRefresh < 800) return;
+            lastRefresh = now;
+            refreshOverview({ silent: true }).catch(function () { /* surfaced via store.error */ });
+          };
+          var timer = setInterval(checkVisible, 1200);
+          var onVisible = function () { checkVisible(); };
+          document.addEventListener('visibilitychange', onVisible);
+          window.addEventListener('focus', onVisible);
+          return function () {
+            clearInterval(timer);
+            document.removeEventListener('visibilitychange', onVisible);
+            window.removeEventListener('focus', onVisible);
+          };
         }, []);
 
         var selKey = selKeyOf(sel);
@@ -1045,7 +1062,7 @@
         }, [selKey, tick]);
 
         if (!overview) {
-          return h('div', { className: 'dmf-main' },
+          return h('div', { className: 'dmf-main', ref: rootRef },
             h('div', { className: 'dmf-main-header' },
               h('div', { className: 'dmf-header-title' },
                 h(MemoryIcon, { size: 20, className: 'dmf-header-icon' }),
@@ -1130,20 +1147,12 @@
             'aria-expanded': isCollapsed ? 'false' : 'true',
             title: isCollapsed ? '点击展开' : '点击折叠',
             onClick: function () {
-              if (isCollapsed) toggleGroup(key);
+              toggleGroup(key);
               selectModule(module);
             },
           },
             h('span', { className: 'dmf-group-label' },
-              h('span', {
-                className: 'dmf-group-caret',
-                role: 'button',
-                'aria-label': isCollapsed ? '展开' : '折叠',
-                onClick: function (e) {
-                  if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
-                  toggleGroup(key);
-                },
-              }, isCollapsed ? '▸' : '▾'),
+              h('span', { className: 'dmf-group-caret', 'aria-hidden': 'true' }, isCollapsed ? '▸' : '▾'),
               h('span', { className: 'dmf-group-title' }, title)
             ),
             h('span', { className: 'dmf-count' }, String(count))
@@ -1182,19 +1191,9 @@
                   : projects.map(function (project) {
                       var selected = !!(sel && sel.type === 'project' && sel.slug === project.slug);
                       var entries = Array.isArray(project.entries) ? project.entries : [];
-                      var nodeKey = 'project:' + project.slug;
-                      var nodeCollapsed = !!(nodeFolded && nodeFolded[nodeKey]);
                       var nodeTitle = project.title || project.slug;
-                      return h('div', { key: project.slug, className: 'dmf-tree-item' + (nodeCollapsed ? ' is-collapsed' : '') },
+                      return h('div', { key: project.slug, className: 'dmf-tree-item' },
                         h('div', { className: 'dmf-project-line' },
-                          h('button', {
-                            type: 'button',
-                            className: 'dmf-node-toggle',
-                            'aria-expanded': nodeCollapsed ? 'false' : 'true',
-                            'aria-label': (nodeCollapsed ? '展开 ' : '折叠 ') + nodeTitle,
-                            title: nodeCollapsed ? '展开该项目记忆' : '折叠该项目记忆',
-                            onClick: function () { toggleNode(nodeKey); },
-                          }, nodeCollapsed ? '▸' : '▾'),
                           h('button', {
                             type: 'button',
                             className: 'dmf-project-row' + (selected ? ' is-active' : ''),
@@ -1207,7 +1206,7 @@
                             )
                           )
                         ),
-                        nodeCollapsed ? null : h('div', { className: 'dmf-sub-files' },
+                        h('div', { className: 'dmf-sub-files' },
                           h(FileRow, {
                             label: 'MEMORY.md',
                             subtitle: '索引 · ' + entries.length + ' 条',
@@ -1237,19 +1236,9 @@
                   ? h('div', { className: 'dmf-side-empty' }, '暂无工作区规则')
                   : rules.map(function (rule) {
                       var selected = !!(sel && sel.type === 'rules' && sel.folder === rule.folder);
-                      var nodeKey = 'rule:' + rule.folder;
-                      var nodeCollapsed = !!(nodeFolded && nodeFolded[nodeKey]);
                       var nodeTitle = rule.title || rule.folder;
-                      return h('div', { key: rule.folder, className: 'dmf-tree-item' + (nodeCollapsed ? ' is-collapsed' : '') },
+                      return h('div', { key: rule.folder, className: 'dmf-tree-item' },
                         h('div', { className: 'dmf-project-line' },
-                          h('button', {
-                            type: 'button',
-                            className: 'dmf-node-toggle',
-                            'aria-expanded': nodeCollapsed ? 'false' : 'true',
-                            'aria-label': (nodeCollapsed ? '展开 ' : '折叠 ') + nodeTitle,
-                            title: nodeCollapsed ? '展开该工作区规则' : '折叠该工作区规则',
-                            onClick: function () { toggleNode(nodeKey); },
-                          }, nodeCollapsed ? '▸' : '▾'),
                           h('button', {
                             type: 'button',
                             className: 'dmf-project-row' + (selected ? ' is-active' : ''),
@@ -1262,7 +1251,7 @@
                             )
                           )
                         ),
-                        nodeCollapsed ? null : h('div', { className: 'dmf-sub-files' },
+                        h('div', { className: 'dmf-sub-files' },
                           h(FileRow, {
                             label: 'rules.md',
                             subtitle: '工作区强制规则',
@@ -1409,7 +1398,7 @@
           h(SettingsForm, { embedded: true })
         );
 
-        return h('div', { className: 'dmf-main' },
+        return h('div', { className: 'dmf-main', ref: rootRef },
           h('div', { className: 'dmf-main-header' },
             h('div', { className: 'dmf-header-title' },
               h(MemoryIcon, { size: 20, className: 'dmf-header-icon' }),
@@ -1470,8 +1459,6 @@
         '.dmf-file-row-sub{font-size:11px;line-height:15px;color:var(--dsw-alias-label-tertiary,#7d8290);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
         '.dmf-tree-item{margin-bottom:2px}',
         '.dmf-project-line{display:flex;align-items:stretch;gap:2px;min-width:0}',
-        '.dmf-node-toggle{appearance:none;flex:none;width:22px;padding:0;border:0;border-radius:6px;background:transparent;color:var(--dsw-alias-label-secondary,#b8bcc4);font:inherit;font-size:11px;line-height:1;cursor:pointer;display:flex;align-items:center;justify-content:center}',
-        '.dmf-node-toggle:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.14));color:var(--dsw-alias-label-primary,#e8e9ed)}',
         '.dmf-project-row{display:flex;flex:1 1 auto;width:auto;min-width:0;border:0;background:transparent;text-align:left;font:inherit;color:var(--dsw-alias-label-secondary,#b8bcc4);cursor:pointer;padding:6px 8px;border-radius:6px}',
         '.dmf-project-row:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.14));color:var(--dsw-alias-label-primary,#e8e9ed)}',
         '.dmf-project-row.is-active{background:var(--dsw-alias-interactive-bg-active,rgba(128,128,128,.16));color:var(--dsw-alias-label-primary,#f2f3f5)}',
