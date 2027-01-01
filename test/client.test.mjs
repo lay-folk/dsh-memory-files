@@ -465,6 +465,21 @@ test('main panel browses global, project and workspace-rule files through RPC', 
   projectsHead.props.onClick()
   await settle(harness.react)
   t = harness.react.lastTree
+  let projectToggles = findAll(t, (n) => n.props && n.props.className === 'dmf-node-toggle' && String(n.props['aria-label'] || '').includes('项目'))
+  assert.equal(projectToggles.length, 2, 'each project row should have its own collapse toggle')
+  assert.ok(projectToggles.every((n) => n.props['aria-expanded'] === 'true'), 'projects should start expanded inside the expanded group')
+  assert.ok(textOf(t).includes('项目一X') && textOf(t).includes('项目二'), 'all project rows and files should be visible')
+  projectToggles[0].props.onClick()
+  await settle(harness.react)
+  t = harness.react.lastTree
+  assert.ok(!textOf(t).includes('项目一X'), 'collapsing a project should hide only its own files')
+  assert.ok(textOf(t).includes('项目一') && textOf(t).includes('项目二'), 'collapsed project row and other projects should stay visible')
+  projectToggles = findAll(t, (n) => n.props && n.props.className === 'dmf-node-toggle' && String(n.props['aria-label'] || '').includes('项目'))
+  assert.equal(projectToggles[0].props['aria-expanded'], 'false')
+  projectToggles[0].props.onClick()
+  await settle(harness.react)
+  assert.ok(textOf(harness.react.lastTree).includes('项目一X'), 'expanding the project should show its files again')
+  t = harness.react.lastTree
   const projectButton = findAll(t, (n) => n.type === 'button' && textOf(n).includes('项目一'))[0]
   assert.ok(projectButton, 'project row should exist')
   projectButton.props.onClick()
@@ -487,6 +502,21 @@ test('main panel browses global, project and workspace-rule files through RPC', 
   assert.ok(rulesHead, 'rules group head should exist')
   rulesHead.props.onClick()
   await settle(harness.react)
+  t = harness.react.lastTree
+  let ruleToggles = findAll(t, (n) => n.props && n.props.className === 'dmf-node-toggle' && String(n.props['aria-label'] || '').includes('工作区规则'))
+  assert.equal(ruleToggles.length, 2, 'each workspace rule row should have its own collapse toggle')
+  assert.equal(findAll(t, (n) => n.type === 'button' && textOf(n).includes('state.json')).length, 2, 'both rule folders should show their files')
+  ruleToggles[0].props.onClick()
+  await settle(harness.react)
+  t = harness.react.lastTree
+  assert.equal(findAll(t, (n) => n.type === 'button' && textOf(n).includes('state.json')).length, 1, 'collapsing a rule folder should hide only its own files')
+  assert.ok(textOf(t).includes('工作区规则一') && textOf(t).includes('工作区规则二'), 'collapsed rule row and other rule folders should stay visible')
+  ruleToggles = findAll(t, (n) => n.props && n.props.className === 'dmf-node-toggle' && String(n.props['aria-label'] || '').includes('工作区规则'))
+  assert.equal(ruleToggles[0].props['aria-expanded'], 'false')
+  ruleToggles[0].props.onClick()
+  await settle(harness.react)
+  t = harness.react.lastTree
+  assert.equal(findAll(t, (n) => n.type === 'button' && textOf(n).includes('state.json')).length, 2, 'expanding the rule folder should show its files again')
   const lastRulesReq = fileRequests[fileRequests.length - 1]
   assert.equal(lastRulesReq.kind, 'rules-file')
   assert.equal(lastRulesReq.folder, 'p1')

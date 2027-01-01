@@ -1003,10 +1003,21 @@
         var collapsedState = useState({ global: true, projects: true, rules: true });
         var collapsed = collapsedState[0];
         var setCollapsed = collapsedState[1];
+        var nodeFoldedState = useState({});
+        var nodeFolded = nodeFoldedState[0];
+        var setNodeFolded = nodeFoldedState[1];
         function toggleGroup(key) {
           var next = Object.assign({}, collapsed);
           next[key] = !next[key];
           setCollapsed(next);
+        }
+        function toggleNode(key) {
+          setNodeFolded(function (prev) {
+            var next = Object.assign({}, prev || {});
+            if (next[key]) delete next[key];
+            else next[key] = true;
+            return next;
+          });
         }
 
         useEffect(function () {
@@ -1171,19 +1182,32 @@
                   : projects.map(function (project) {
                       var selected = !!(sel && sel.type === 'project' && sel.slug === project.slug);
                       var entries = Array.isArray(project.entries) ? project.entries : [];
-                      return h('div', { key: project.slug, className: 'dmf-tree-item' },
-                        h('button', {
-                          type: 'button',
-                          className: 'dmf-project-row' + (selected ? ' is-active' : ''),
-                          title: (project.mainDirectory || project.slug) + '\n' + project.slug,
-                          onClick: function () { selectProject(project); },
-                        },
-                          h('span', { className: 'dmf-project-main' },
-                            h('span', { className: 'dmf-project-title' }, project.title || project.slug),
-                            h('span', { className: 'dmf-project-sub' }, entries.length + ' 条记忆' + (project.workspaceId ? '' : ' · 旧目录'))
+                      var nodeKey = 'project:' + project.slug;
+                      var nodeCollapsed = !!(nodeFolded && nodeFolded[nodeKey]);
+                      var nodeTitle = project.title || project.slug;
+                      return h('div', { key: project.slug, className: 'dmf-tree-item' + (nodeCollapsed ? ' is-collapsed' : '') },
+                        h('div', { className: 'dmf-project-line' },
+                          h('button', {
+                            type: 'button',
+                            className: 'dmf-node-toggle',
+                            'aria-expanded': nodeCollapsed ? 'false' : 'true',
+                            'aria-label': (nodeCollapsed ? '展开 ' : '折叠 ') + nodeTitle,
+                            title: nodeCollapsed ? '展开该项目记忆' : '折叠该项目记忆',
+                            onClick: function () { toggleNode(nodeKey); },
+                          }, nodeCollapsed ? '▸' : '▾'),
+                          h('button', {
+                            type: 'button',
+                            className: 'dmf-project-row' + (selected ? ' is-active' : ''),
+                            title: (project.mainDirectory || project.slug) + '\n' + project.slug,
+                            onClick: function () { selectProject(project); },
+                          },
+                            h('span', { className: 'dmf-project-main' },
+                              h('span', { className: 'dmf-project-title' }, nodeTitle),
+                              h('span', { className: 'dmf-project-sub' }, entries.length + ' 条记忆' + (project.workspaceId ? '' : ' · 旧目录'))
+                            )
                           )
                         ),
-                        h('div', { className: 'dmf-sub-files' },
+                        nodeCollapsed ? null : h('div', { className: 'dmf-sub-files' },
                           h(FileRow, {
                             label: 'MEMORY.md',
                             subtitle: '索引 · ' + entries.length + ' 条',
@@ -1213,19 +1237,32 @@
                   ? h('div', { className: 'dmf-side-empty' }, '暂无工作区规则')
                   : rules.map(function (rule) {
                       var selected = !!(sel && sel.type === 'rules' && sel.folder === rule.folder);
-                      return h('div', { key: rule.folder, className: 'dmf-tree-item' },
-                        h('button', {
-                          type: 'button',
-                          className: 'dmf-project-row' + (selected ? ' is-active' : ''),
-                          title: (rule.mainDirectory || rule.folder) + '\n' + rule.folder,
-                          onClick: function () { selectRule(rule); },
-                        },
-                          h('span', { className: 'dmf-project-main' },
-                            h('span', { className: 'dmf-project-title' }, rule.title || rule.folder),
-                            h('span', { className: 'dmf-project-sub' }, (rule.total || 0) + ' 条（全局 ' + (rule.totalGlobal || 0) + ' / 项目 ' + (rule.totalProject || 0) + '）')
+                      var nodeKey = 'rule:' + rule.folder;
+                      var nodeCollapsed = !!(nodeFolded && nodeFolded[nodeKey]);
+                      var nodeTitle = rule.title || rule.folder;
+                      return h('div', { key: rule.folder, className: 'dmf-tree-item' + (nodeCollapsed ? ' is-collapsed' : '') },
+                        h('div', { className: 'dmf-project-line' },
+                          h('button', {
+                            type: 'button',
+                            className: 'dmf-node-toggle',
+                            'aria-expanded': nodeCollapsed ? 'false' : 'true',
+                            'aria-label': (nodeCollapsed ? '展开 ' : '折叠 ') + nodeTitle,
+                            title: nodeCollapsed ? '展开该工作区规则' : '折叠该工作区规则',
+                            onClick: function () { toggleNode(nodeKey); },
+                          }, nodeCollapsed ? '▸' : '▾'),
+                          h('button', {
+                            type: 'button',
+                            className: 'dmf-project-row' + (selected ? ' is-active' : ''),
+                            title: (rule.mainDirectory || rule.folder) + '\n' + rule.folder,
+                            onClick: function () { selectRule(rule); },
+                          },
+                            h('span', { className: 'dmf-project-main' },
+                              h('span', { className: 'dmf-project-title' }, nodeTitle),
+                              h('span', { className: 'dmf-project-sub' }, (rule.total || 0) + ' 条（全局 ' + (rule.totalGlobal || 0) + ' / 项目 ' + (rule.totalProject || 0) + '）')
+                            )
                           )
                         ),
-                        h('div', { className: 'dmf-sub-files' },
+                        nodeCollapsed ? null : h('div', { className: 'dmf-sub-files' },
                           h(FileRow, {
                             label: 'rules.md',
                             subtitle: '工作区强制规则',
@@ -1432,7 +1469,10 @@
         '.dmf-file-row-name{font-size:12.5px;line-height:18px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
         '.dmf-file-row-sub{font-size:11px;line-height:15px;color:var(--dsw-alias-label-tertiary,#7d8290);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
         '.dmf-tree-item{margin-bottom:2px}',
-        '.dmf-project-row{display:flex;width:100%;min-width:0;border:0;background:transparent;text-align:left;font:inherit;color:var(--dsw-alias-label-secondary,#b8bcc4);cursor:pointer;padding:6px 8px;border-radius:6px}',
+        '.dmf-project-line{display:flex;align-items:stretch;gap:2px;min-width:0}',
+        '.dmf-node-toggle{appearance:none;flex:none;width:22px;padding:0;border:0;border-radius:6px;background:transparent;color:var(--dsw-alias-label-secondary,#b8bcc4);font:inherit;font-size:11px;line-height:1;cursor:pointer;display:flex;align-items:center;justify-content:center}',
+        '.dmf-node-toggle:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.14));color:var(--dsw-alias-label-primary,#e8e9ed)}',
+        '.dmf-project-row{display:flex;flex:1 1 auto;width:auto;min-width:0;border:0;background:transparent;text-align:left;font:inherit;color:var(--dsw-alias-label-secondary,#b8bcc4);cursor:pointer;padding:6px 8px;border-radius:6px}',
         '.dmf-project-row:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.14));color:var(--dsw-alias-label-primary,#e8e9ed)}',
         '.dmf-project-row.is-active{background:var(--dsw-alias-interactive-bg-active,rgba(128,128,128,.16));color:var(--dsw-alias-label-primary,#f2f3f5)}',
         '.dmf-project-main{display:flex;flex-direction:column;min-width:0;gap:1px}',
