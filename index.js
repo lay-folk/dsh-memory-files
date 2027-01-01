@@ -1765,8 +1765,7 @@ function buildOverview(config, meta = {}) {
   }
 }
 
-function readMemoryFile(config, payload = {}) {
-  const roots = resolveRoots(config)
+function resolveMemoryFileTarget(roots, payload = {}) {
   const kind = typeof payload?.kind === 'string' ? payload.kind : ''
   let filePath = ''
   let file = ''
@@ -1811,11 +1810,18 @@ function readMemoryFile(config, payload = {}) {
   } else {
     throw new Error('未知的文件类型')
   }
+  return { kind, filePath, file, display }
+}
+
+function readMemoryFile(config, payload = {}) {
+  const roots = resolveRoots(config)
+  const { kind, filePath, file, display } = resolveMemoryFileTarget(roots, payload)
   if (!fs.existsSync(filePath)) throw new Error(`文件不存在：${display}`)
   const stat = fs.statSync(filePath)
   if (!stat.isFile()) throw new Error('目标不是文件')
   const raw = fs.readFileSync(filePath, 'utf8')
   const truncated = raw.length > FILE_READ_MAX_CHARS
+  const editable = !truncated && /\.md$/i.test(file)
   return {
     kind,
     file,
@@ -1824,8 +1830,39 @@ function readMemoryFile(config, payload = {}) {
     size: stat.size,
     mtimeMs: stat.mtimeMs,
     truncated,
+    editable,
     content: truncated ? `${raw.slice(0, FILE_READ_MAX_CHARS)}\n…（文件内容过长，已截断）` : raw,
   }
+}
+
+function saveMemoryFile(config, payload = {}) {
+  const roots = resolveRoots(config)
+  const content = payload?.content
+  if (typeof content !== 'string') throw new Error('缺少文件内容')
+  if (content.length > FILE_READ_MAX_CHARS) throw new Error(`文件内容过长（最多 ${FILE_READ_MAX_CHARS} 字符）`)
+  if (content.includes('\u0000')) throw new Error('文件内容包含非法空字符')
+  const target = resolveMemoryFileTarget(roots, payload)
+  if (!/\.md$/i.test(target.file)) throw new Error('仅支持编辑 Markdown 记忆文件')
+  if (!fs.existsSync(target.filePath)) throw new Error(`文件不存在：${target.display}`)
+  const stat = fs.statSync(target.filePath)
+  if (!stat.isFile()) throw new Error('目标不是文件')
+  const raw = fs.readFileSync(target.filePath, 'utf8')
+  if (raw.length > FILE_READ_MAX_CHARS) throw new Error('文件内容过长，请直接在磁盘上编辑')
+  let changed = false
+  if (raw !== content) {
+    atomicWrite(target.filePath, content)
+    changed = true
+  }
+  let rulesSynced = []
+  if (changed) {
+    if (target.kind === 'global-index' || target.kind === 'global-entry') {
+      rulesSynced = refreshRulesAfterImport(config, roots, { scope: 'global' })
+    } else if (target.kind === 'project-index' || target.kind === 'project-entry') {
+      const project = scanProjectDirs(roots).find((item) => item.slug === payload?.slug)
+      if (project) rulesSynced = refreshRulesAfterImport(config, roots, { scope: 'project', project })
+    }
+  }
+  return { ...readMemoryFile(config, payload), saved: true, changed, rulesSynced }
 }
 
 function saveMemorySettings(liveConfig, state, payload = {}) {
@@ -2278,6 +2315,7 @@ async function handleMemoryRpc(liveConfig, state, endpoint, payload) {
       return okResult(buildOverview(liveConfig, { settingsFile: state.settingsFile, loadError: state.loadError }))
     }
     if (endpoint === 'memory.file') return okResult(readMemoryFile(liveConfig, payload))
+    if (endpoint === 'memory.file.save') return okResult(saveMemoryFile(liveConfig, payload))
     if (endpoint === 'memory.settings.save') return okResult(saveMemorySettings(liveConfig, state, payload))
     if (endpoint === 'memory.import.sources') return okResult(detectImportSources())
     if (endpoint === 'memory.import.scan') return okResult(scanImportSource(payload?.dir))
@@ -2361,6 +2399,7 @@ export const __test__ = {
   detectWorkspaceRulesTrigger,
   buildOverview,
   readMemoryFile,
+  saveMemoryFile,
   saveMemorySettings,
   handleMemoryRpc,
   autoSyncAfterMutation,

@@ -36,7 +36,7 @@ function setup(root, options = {}) {
       return () => handlers.delete(event)
     },
   }
-  apply(ctx, { root, ...(options.config || {}) })
+  apply(ctx, { root, settingsFile: path.join(root, 'test-settings.json'), ...(options.config || {}) })
   return { ctx, tools, section, handlers, dispose: () => disposers.forEach((fn) => fn()) }
 }
 
@@ -694,4 +694,83 @@ test('host RPC serves overview, memory files, validates settings and migrates di
   assert.equal(savedJson.sidebarPosition, 'bottom')
   assert.equal(liveConfig.root, newRoot)
   assert.equal(migrateResult.value.overview.roots.root, newRoot)
+})
+
+test('memory.file.save writes edited markdown, refreshes rules, and rejects unsafe input', async (t) => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-memory-save-'))
+  t.after(() => fs.rmSync(temp, { recursive: true, force: true }))
+  const root = path.join(temp, 'memory')
+  const settingsFile = path.join(temp, 'settings.json')
+  fs.mkdirSync(path.join(root, 'global'), { recursive: true })
+  fs.mkdirSync(path.join(root, 'projects', 'p1'), { recursive: true })
+  fs.mkdirSync(path.join(root, 'workspace-rules', 'p1'), { recursive: true })
+  fs.writeFileSync(path.join(root, 'global', 'a.md'), '---\nname: a\ntitle: 全局A\n---\n内容A\n', 'utf8')
+  fs.writeFileSync(path.join(root, 'global', 'MEMORY.md'), '# Global Index\n- [全局A](a.md)\n', 'utf8')
+  fs.writeFileSync(path.join(root, 'projects', 'p1', 'x.md'), '---\nname: x\ntitle: 项目X\ndescription: 旧描述\n---\n内容X\n', 'utf8')
+  fs.writeFileSync(path.join(root, 'projects', 'p1', 'MEMORY.md'), '# Project Index\n- [项目X](x.md)\n', 'utf8')
+  fs.writeFileSync(path.join(root, 'workspace-rules', 'p1', 'rules.md'), '# Rules\n', 'utf8')
+  fs.writeFileSync(path.join(root, 'workspace-rules', 'p1', 'state.json'), '{"workspaceId":"p1","entries":{}}\n', 'utf8')
+  const baseConfig = { root }
+  const liveConfig = { ...baseConfig, settingsFile }
+  const state = { baseConfig, savedSettings: {}, settingsFile, loadError: null }
+  const edited = '---\nname: x\ntitle: 项目X\ndescription: 新描述\ntriggers:\n  - 记忆保存测试词\n---\n内容X-已编辑\n'
+
+  const saveResult = await __test__.handleMemoryRpc(liveConfig, state, 'memory.file.save', {
+    kind: 'project-entry', slug: 'p1', file: 'x.md', content: edited,
+  })
+  assert.equal(saveResult.ok, true)
+  assert.equal(saveResult.value.saved, true)
+  assert.equal(saveResult.value.changed, true)
+  assert.equal(saveResult.value.content, edited)
+  assert.equal(saveResult.value.editable, true)
+  assert.equal(fs.readFileSync(path.join(root, 'projects', 'p1', 'x.md'), 'utf8'), edited)
+  const rulesAfter = fs.readFileSync(path.join(root, 'workspace-rules', 'p1', 'rules.md'), 'utf8')
+  assert.match(rulesAfter, /记忆保存测试词/)
+
+  const again = await __test__.handleMemoryRpc(liveConfig, state, 'memory.file.save', {
+    kind: 'project-entry', slug: 'p1', file: 'x.md', content: edited,
+  })
+  assert.equal(again.ok, true)
+  assert.equal(again.value.changed, false)
+
+  // 索引文件与 global 条目同样可编辑
+  const globalSave = await __test__.handleMemoryRpc(liveConfig, state, 'memory.file.save', {
+    kind: 'global-entry', file: 'a.md', content: '---\nname: a\ntitle: 全局A\n---\n全局改动\n',
+  })
+  assert.equal(globalSave.ok, true)
+  assert.equal(fs.readFileSync(path.join(root, 'global', 'a.md'), 'utf8'), '---\nname: a\ntitle: 全局A\n---\n全局改动\n')
+
+  const badContent = await __test__.handleMemoryRpc(liveConfig, state, 'memory.file.save', {
+    kind: 'project-entry', slug: 'p1', file: 'x.md', content: 'bad\u0000content',
+  })
+  assert.equal(badContent.ok, false)
+  assert.equal(badContent.error.code, 'bad-request')
+  assert.equal(fs.readFileSync(path.join(root, 'projects', 'p1', 'x.md'), 'utf8'), edited)
+
+  const badTraversal = await __test__.handleMemoryRpc(liveConfig, state, 'memory.file.save', {
+    kind: 'global-entry', file: '../secret.md', content: 'x',
+  })
+  assert.equal(badTraversal.ok, false)
+  assert.equal(badTraversal.error.code, 'bad-request')
+
+  const stateBefore = fs.readFileSync(path.join(root, 'workspace-rules', 'p1', 'state.json'), 'utf8')
+  const nonMarkdown = await __test__.handleMemoryRpc(liveConfig, state, 'memory.file.save', {
+    kind: 'rules-file', folder: 'p1', file: 'state.json', content: '{}',
+  })
+  assert.equal(nonMarkdown.ok, false)
+  assert.match(nonMarkdown.error.message, /仅支持编辑 Markdown/)
+  assert.equal(fs.readFileSync(path.join(root, 'workspace-rules', 'p1', 'state.json'), 'utf8'), stateBefore)
+
+  const missing = await __test__.handleMemoryRpc(liveConfig, state, 'memory.file.save', {
+    kind: 'global-entry', file: 'nope.md', content: 'x',
+  })
+  assert.equal(missing.ok, false)
+  assert.match(missing.error.message, /文件不存在/)
+  assert.equal(fs.existsSync(path.join(root, 'global', 'nope.md')), false)
+
+  const missingContent = await __test__.handleMemoryRpc(liveConfig, state, 'memory.file.save', {
+    kind: 'global-entry', file: 'a.md',
+  })
+  assert.equal(missingContent.ok, false)
+  assert.match(missingContent.error.message, /缺少文件内容/)
 })

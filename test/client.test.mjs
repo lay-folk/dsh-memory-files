@@ -262,9 +262,11 @@ function createHarness(options = {}) {
     slots,
     connection: { rpc },
     __layout: { selectPanel(id) { panelSelections.push(id) } },
+    __uiWorkspace: options.uiWorkspace || null,
     get(name) {
       if (name === 'layout') return ctx.__layout
       if (name === 'connection') return ctx.connection
+      if (name === 'uiWorkspace') return ctx.__uiWorkspace
       return undefined
     },
     on() { return () => {} },
@@ -422,30 +424,46 @@ test('main panel browses global, project and workspace-rule files through RPC', 
   assert.match(text, /全局记忆/)
   assert.match(text, /项目记忆/)
   assert.match(text, /工作区规则/)
-  assert.match(text, /全局A/)
-  assert.match(text, /项目一/)
-  assert.match(text, /工作区规则一/)
+  // directory groups start collapsed by default
+  assert.ok(!text.includes('全局A'), 'global entries should be hidden until expanded')
+  assert.ok(!text.includes('项目一'), 'project rows should be hidden until expanded')
+  assert.ok(!text.includes('工作区规则一'), 'rule rows should be hidden until expanded')
   assert.deepEqual(fileRequests[0], { kind: 'global-index' })
   assert.match(textOf(harness.react.lastTree), /# demo\nglobal-index/)
 
-  // collapse and expand the global group via its caret
+  // expand the global group via its header, then collapse and expand via its caret
   let t = harness.react.lastTree
   let carets = findAll(t, (n) => n.props && n.props.className === 'dmf-group-caret')
   assert.equal(carets.length, 3, 'each group head should have a collapse caret')
+  assert.equal(textOf(carets[0]), '▸')
+  let globalHead = findAll(t, (n) => n.type === 'button' && n.props.className.includes('dmf-group-head') && textOf(n).includes('全局记忆'))[0]
+  assert.ok(globalHead, 'collapsed global header should exist')
+  assert.equal(globalHead.props['aria-expanded'], 'false')
+  globalHead.props.onClick()
+  await settle(harness.react)
+  assert.ok(textOf(harness.react.lastTree).includes('全局A'), 'clicking a collapsed header should expand the group')
+
+  t = harness.react.lastTree
+  carets = findAll(t, (n) => n.props && n.props.className === 'dmf-group-caret')
   assert.equal(textOf(carets[0]), '▾')
   let stopped = false
   carets[0].props.onClick({ stopPropagation: () => { stopped = true } })
   await settle(harness.react)
   assert.equal(stopped, true, 'caret click should not trigger header selection')
   assert.ok(!textOf(harness.react.lastTree).includes('全局A'), 'collapsed global group should hide its file rows')
-  const globalHead = findAll(harness.react.lastTree, (n) => n.type === 'button' && n.props.className.includes('dmf-group-head') && textOf(n).includes('全局记忆'))[0]
+  globalHead = findAll(harness.react.lastTree, (n) => n.type === 'button' && n.props.className.includes('dmf-group-head') && textOf(n).includes('全局记忆'))[0]
   assert.ok(globalHead, 'collapsed global header should remain visible')
   assert.equal(globalHead.props['aria-expanded'], 'false')
   globalHead.props.onClick()
   await settle(harness.react)
   assert.ok(textOf(harness.react.lastTree).includes('全局A'), 'clicking a collapsed header should expand the group')
 
-  // select project
+  // expand projects group and select a project
+  t = harness.react.lastTree
+  const projectsHead = findAll(t, (n) => n.type === 'button' && n.props.className.includes('dmf-group-head') && textOf(n).includes('项目记忆'))[0]
+  assert.ok(projectsHead, 'projects group head should exist')
+  projectsHead.props.onClick()
+  await settle(harness.react)
   t = harness.react.lastTree
   const projectButton = findAll(t, (n) => n.type === 'button' && textOf(n).includes('项目一'))[0]
   assert.ok(projectButton, 'project row should exist')
@@ -690,6 +708,68 @@ test('overview with bottom positioning registers footer action and settings sect
   assert.ok(findInput(harness.react.lastTree, 'dmf-setting-root'))
 })
 
+test('settings directory fields pick local folders through uiWorkspace.pickDirectory', async () => {
+  const picks = []
+  let nextPick = 'E:\\Picked\\memory'
+  let failNext = false
+  const harness = createHarness({
+    declaredSlots: ['main', 'settings.section', 'settings.section.icon', 'sidebar.panellist', 'sidebar.footer.action'],
+    uiWorkspace: {
+      pickDirectory() {
+        picks.push(nextPick)
+        if (failNext) return Promise.reject(new Error('对话框不可用'))
+        return Promise.resolve(nextPick)
+      },
+    },
+    handlers: {
+      'memory.overview': () => makeOverview(),
+      'memory.file': (payload) => ({ path: 'p', size: 1, mtimeMs: 1700000000000, content: '' }),
+    },
+  })
+  harness.moduleExports.apply(harness.ctx)
+  await settle(harness.react)
+  const Section = harness.entries('settings.section')[0].component
+  renderApp(harness, Section, {})
+  await settle(harness.react)
+
+  let t = harness.react.lastTree
+  let pickButtons = findAll(t, (n) => n.type === 'button' && textOf(n).includes('选择文件夹'))
+  assert.equal(pickButtons.length, 3, 'root/globalDir/projectsDir each get a picker button')
+
+  // pick root directory
+  pickButtons[0].props.onClick()
+  await settle(harness.react)
+  t = harness.react.lastTree
+  assert.equal(picks.length, 1)
+  assert.equal(findInput(t, 'dmf-setting-root').props.value, 'E:\\Picked\\memory')
+  assert.equal(findInput(t, 'dmf-setting-globalDir').props.value, '')
+
+  // pick projectsDir directory
+  nextPick = 'E:\\Picked\\projects'
+  pickButtons = findAll(t, (n) => n.type === 'button' && textOf(n).includes('选择文件夹'))
+  pickButtons[2].props.onClick()
+  await settle(harness.react)
+  t = harness.react.lastTree
+  assert.equal(findInput(t, 'dmf-setting-projectsDir').props.value, 'E:\\Picked\\projects')
+
+  // canceling the dialog keeps the current value
+  nextPick = null
+  pickButtons = findAll(t, (n) => n.type === 'button' && textOf(n).includes('选择文件夹'))
+  pickButtons[1].props.onClick()
+  await settle(harness.react)
+  t = harness.react.lastTree
+  assert.equal(findInput(t, 'dmf-setting-globalDir').props.value, '')
+  assert.equal(findInput(t, 'dmf-setting-root').props.value, 'E:\\Picked\\memory')
+
+  // picker failure shows an error instead of throwing
+  failNext = true
+  pickButtons = findAll(t, (n) => n.type === 'button' && textOf(n).includes('选择文件夹'))
+  pickButtons[1].props.onClick()
+  await settle(harness.react)
+  t = harness.react.lastTree
+  assert.match(textOf(t), /选择文件夹失败：对话框不可用/)
+})
+
 test('deferred slot injection does not leave a stale top entry after switching to bottom', async () => {
   const overview = makeOverview({ settings: { sidebarPosition: 'bottom' } })
   const harness = createHarness({
@@ -713,4 +793,52 @@ test('deferred slot injection does not leave a stale top entry after switching t
   }
   assert.equal(harness.entries('sidebar.panellist').length, 0)
   assert.equal(harness.entries('sidebar.footer.action').length, 1)
+})
+
+test('main panel edits a markdown memory file, saves through RPC and shows saved state', async () => {
+  const overview = makeOverview()
+  const saveCalls = []
+  let currentContent = '# 旧内容\n'
+  const harness = createHarness({
+    declaredSlots: ['main', 'settings.section', 'settings.section.icon', 'sidebar.panellist', 'sidebar.footer.action'],
+    handlers: {
+      'memory.overview': () => overview,
+      'memory.file': () => ({ path: 'E:\\DSH\\memory\\global\\MEMORY.md', size: currentContent.length, mtimeMs: 1700000000000, content: currentContent, editable: true, truncated: false }),
+      'memory.file.save': (payload) => {
+        saveCalls.push(payload)
+        currentContent = payload.content
+        return { path: 'E:\\DSH\\memory\\global\\MEMORY.md', size: currentContent.length, mtimeMs: 1700000001000, content: currentContent, editable: true, truncated: false, saved: true, changed: true }
+      },
+    },
+  })
+  harness.moduleExports.apply(harness.ctx)
+  const Panel = harness.entries('main')[0].component
+  renderApp(harness, Panel)
+  await settle(harness.react)
+
+  assert.match(textOf(harness.react.lastTree), /# 旧内容/)
+  const editBtn = findButton(harness.react.lastTree, '编辑')
+  assert.ok(editBtn, 'edit button should exist for an editable markdown file')
+  assert.equal(editBtn.props.disabled, false)
+  editBtn.props.onClick()
+  await settle(harness.react)
+
+  const textarea = findAll(harness.react.lastTree, (n) => n.type === 'textarea' && n.props.className === 'dmf-editor')[0]
+  assert.ok(textarea, 'editor textarea should be rendered after clicking edit')
+  assert.equal(textarea.props.value, '# 旧内容\n')
+  textarea.props.onChange({ target: { value: '# 新内容\n' } })
+  await settle(harness.react)
+  assert.match(textOf(harness.react.lastTree), /已修改，点击保存写入记忆文件/)
+
+  const saveBtn = findButton(harness.react.lastTree, '保存')
+  assert.ok(saveBtn, 'save button should exist')
+  assert.equal(saveBtn.props.disabled, false)
+  saveBtn.props.onClick()
+  await settle(harness.react)
+  assert.equal(saveCalls.length, 1)
+  assert.equal(saveCalls[0].kind, 'global-index')
+  assert.equal(saveCalls[0].content, '# 新内容\n')
+  assert.match(textOf(harness.react.lastTree), /# 新内容/)
+  assert.match(textOf(harness.react.lastTree), /已保存/)
+  assert.equal(findAll(harness.react.lastTree, (n) => n.type === 'textarea' && n.props.className === 'dmf-editor').length, 0, 'editor should close after save')
 })

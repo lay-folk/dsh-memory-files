@@ -291,6 +291,9 @@
         var modalErrorState = useState(null);
         var modalError = modalErrorState[0];
         var setModalError = modalErrorState[1];
+        var pickingState = useState(null);
+        var picking = pickingState[0];
+        var setPicking = pickingState[1];
 
         useEffect(function () { ensureOverviewLoaded(); }, []);
 
@@ -393,18 +396,49 @@
           setError(null);
         }
 
+        function chooseFolder(key) {
+          var workspace = lookupService('uiWorkspace');
+          if (!workspace || typeof workspace.pickDirectory !== 'function') {
+            setError('当前环境不支持选择文件夹，请直接输入路径');
+            return;
+          }
+          setPicking(key);
+          setError(null);
+          setNotice(null);
+          Promise.resolve()
+            .then(function () { return workspace.pickDirectory(); })
+            .then(function (picked) {
+              setPicking(null);
+              if (typeof picked === 'string' && picked.length > 0) {
+                update(key, picked);
+              }
+            }, function (err) {
+              setPicking(null);
+              setError('选择文件夹失败：' + errorText(err));
+            });
+        }
+
         var pathField = function (key, label, hint, placeholder) {
+          var choosing = picking === key;
           return h('div', { className: 'dmf-field' },
             h('label', { className: 'dmf-label', htmlFor: 'dmf-setting-' + key }, label),
-            h('input', {
-              id: 'dmf-setting-' + key,
-              type: 'text',
-              className: 'dmf-input is-mono',
-              value: draft[key],
-              placeholder: placeholder || '',
-              spellCheck: false,
-              onChange: function (event) { update(key, event.target.value); },
-            }),
+            h('div', { className: 'dmf-path-row' },
+              h('input', {
+                id: 'dmf-setting-' + key,
+                type: 'text',
+                className: 'dmf-input is-mono',
+                value: draft[key],
+                placeholder: placeholder || '',
+                spellCheck: false,
+                onChange: function (event) { update(key, event.target.value); },
+              }),
+              h('button', {
+                type: 'button',
+                className: 'dmf-btn dmf-path-pick',
+                disabled: choosing || !!picking,
+                onClick: function () { chooseFolder(key); },
+              }, choosing ? '选择中…' : '选择文件夹')
+            ),
             h('div', { className: 'dmf-field-help' }, hint)
           );
         };
@@ -962,8 +996,11 @@
         var tickState = useState(0);
         var tick = tickState[0];
         var setTick = tickState[1];
+        var editState = useState({ active: false, text: '', saving: false, error: null, notice: '' });
+        var edit = editState[0];
+        var setEdit = editState[1];
         var fileSeqRef = useRef(0);
-        var collapsedState = useState({});
+        var collapsedState = useState({ global: true, projects: true, rules: true });
         var collapsed = collapsedState[0];
         var setCollapsed = collapsedState[1];
         function toggleGroup(key) {
@@ -985,6 +1022,7 @@
           var payload = toFilePayload(sel);
           if (!payload) return;
           var seq = ++fileSeqRef.current;
+          setEdit({ active: false, text: '', saving: false, error: null, notice: '' });
           setFile({ loading: true, error: null, data: null });
           rpcCall('memory.file', payload).then(unwrapRpc).then(function (value) {
             if (seq !== fileSeqRef.current) return;
@@ -1145,11 +1183,11 @@
                             h('span', { className: 'dmf-project-sub' }, entries.length + ' 条记忆' + (project.workspaceId ? '' : ' · 旧目录'))
                           )
                         ),
-                        selected ? h('div', { className: 'dmf-sub-files' },
+                        h('div', { className: 'dmf-sub-files' },
                           h(FileRow, {
                             label: 'MEMORY.md',
                             subtitle: '索引 · ' + entries.length + ' 条',
-                            active: sel.file === 'MEMORY.md',
+                            active: !!(sel && sel.type === 'project' && sel.slug === project.slug && sel.file === 'MEMORY.md'),
                             onClick: function () { setSel({ type: 'project', slug: project.slug, file: 'MEMORY.md' }); },
                           }),
                           entries.map(function (entry) {
@@ -1158,11 +1196,11 @@
                               label: entry.title || entry.name || entry.file,
                               subtitle: entry.file + (entry.description ? ' · ' + entry.description : ''),
                               title: entry.file + '\n' + (entry.description || ''),
-                              active: sel.file === entry.file,
+                              active: !!(sel && sel.type === 'project' && sel.slug === project.slug && sel.file === entry.file),
                               onClick: function () { setSel({ type: 'project', slug: project.slug, file: entry.file }); },
                             });
                           })
-                        ) : null
+                        )
                       );
                     })
               )
@@ -1187,20 +1225,20 @@
                             h('span', { className: 'dmf-project-sub' }, (rule.total || 0) + ' 条（全局 ' + (rule.totalGlobal || 0) + ' / 项目 ' + (rule.totalProject || 0) + '）')
                           )
                         ),
-                        selected ? h('div', { className: 'dmf-sub-files' },
+                        h('div', { className: 'dmf-sub-files' },
                           h(FileRow, {
                             label: 'rules.md',
                             subtitle: '工作区强制规则',
-                            active: sel.file === 'rules.md',
+                            active: !!(sel && sel.type === 'rules' && sel.folder === rule.folder && sel.file === 'rules.md'),
                             onClick: function () { setSel({ type: 'rules', folder: rule.folder, file: 'rules.md' }); },
                           }),
                           h(FileRow, {
                             label: 'state.json',
                             subtitle: '规则状态记录',
-                            active: sel.file === 'state.json',
+                            active: !!(sel && sel.type === 'rules' && sel.folder === rule.folder && sel.file === 'state.json'),
                             onClick: function () { setSel({ type: 'rules', folder: rule.folder, file: 'state.json' }); },
                           })
-                        ) : null
+                        )
                       );
                     })
               )
@@ -1218,6 +1256,30 @@
             breadcrumb = '工作区规则 / ' + ((activeRule && (activeRule.title || activeRule.folder)) || sel.folder || '') + ' / ' + sel.file;
           }
         }
+
+        var canEdit = !!(sel && file.data && !file.data.truncated && !(sel.type === 'rules' && sel.file === 'state.json') && file.data.editable !== false);
+        var beginEdit = function () {
+          if (!canEdit || !file.data) return;
+          setEdit({ active: true, text: file.data.content || '', saving: false, error: null, notice: '' });
+        };
+        var cancelEdit = function () {
+          if (edit.saving) return;
+          setEdit({ active: false, text: '', saving: false, error: null, notice: '' });
+        };
+        var saveEdit = function () {
+          if (!sel || !file.data || edit.saving) return;
+          var payload = toFilePayload(sel);
+          if (!payload) return;
+          payload.content = edit.text;
+          setEdit(function (prev) { return Object.assign({}, prev, { saving: true, error: null, notice: '' }); });
+          rpcCall('memory.file.save', payload).then(unwrapRpc).then(function (value) {
+            setFile({ loading: false, error: null, data: value });
+            setEdit({ active: false, text: '', saving: false, error: null, notice: '已保存' });
+            refreshOverview().catch(function () { /* refresh error surfaced via store */ });
+          }, function (err) {
+            setEdit(function (prev) { return Object.assign({}, prev, { saving: false, error: errorText(err) }); });
+          });
+        };
 
         var previewContent = null;
         if (!sel) {
@@ -1239,15 +1301,43 @@
           if (sel.type === 'rules' && sel.file === 'state.json') {
             try { content = JSON.stringify(JSON.parse(content), null, 2); } catch (e) { /* keep raw */ }
           }
-          previewContent = h('div', { className: 'dmf-preview' },
-            h('div', { className: 'dmf-preview-meta' },
-              h('code', { className: 'dmf-preview-path', title: file.data.path }, file.data.path),
-              h('span', { className: 'dmf-preview-stats' },
-                (formatBytes(file.data.size) ? formatBytes(file.data.size) + ' · ' : '') + (formatTime(file.data.mtimeMs) || '')
-              )
-            ),
-            h('pre', { className: 'dmf-file-content' }, content === '' ? '（空文件）' : content)
+          var metaRow = h('div', { className: 'dmf-preview-meta' },
+            h('code', { className: 'dmf-preview-path', title: file.data.path }, file.data.path),
+            h('span', { className: 'dmf-preview-stats' },
+              (formatBytes(file.data.size) ? formatBytes(file.data.size) + ' · ' : '') + (formatTime(file.data.mtimeMs) || '') + (edit.notice ? ' · ' + edit.notice : '')
+            )
           );
+          if (edit.active) {
+            var editDirty = edit.text !== (file.data.content || '');
+            previewContent = h('div', { className: 'dmf-preview' },
+              metaRow,
+              h('textarea', {
+                className: 'dmf-editor',
+                value: edit.text,
+                spellCheck: false,
+                'aria-label': '编辑文件内容',
+                onChange: function (e) {
+                  var value = e && e.target ? e.target.value : '';
+                  setEdit(function (prev) { return Object.assign({}, prev, { text: value, error: null, notice: '' }); });
+                },
+              }),
+              h('div', { className: 'dmf-editor-foot' },
+                h('span', { className: 'dmf-editor-status' + (edit.error ? ' is-error' : '') },
+                  edit.error ? ('保存失败：' + edit.error) : (editDirty ? '已修改，点击保存写入记忆文件' : '未修改')
+                ),
+                h('button', {
+                  type: 'button', className: 'dmf-btn dmf-btn-primary',
+                  disabled: edit.saving || !editDirty,
+                  onClick: saveEdit,
+                }, edit.saving ? '保存中…' : '保存')
+              )
+            );
+          } else {
+            previewContent = h('div', { className: 'dmf-preview' },
+              metaRow,
+              h('pre', { className: 'dmf-file-content' }, content === '' ? '（空文件）' : content)
+            );
+          }
         } else {
           previewContent = h('div', { className: 'dmf-empty dmf-empty-main' }, h(Spinner));
         }
@@ -1255,11 +1345,25 @@
         var rightPane = h('section', { className: 'dmf-content' },
           h('div', { className: 'dmf-preview-head' },
             h('div', { className: 'dmf-breadcrumb', title: breadcrumb }, breadcrumb),
-            h('button', {
-              type: 'button', className: 'dmf-btn dmf-btn-ghost dmf-btn-small',
-              disabled: !sel,
-              onClick: function () { setTick(function (v) { return v + 1; }); },
-            }, '重新读取')
+            h('div', { className: 'dmf-preview-actions' },
+              edit.active
+                ? h('button', {
+                    type: 'button', className: 'dmf-btn dmf-btn-ghost dmf-btn-small',
+                    disabled: edit.saving,
+                    onClick: cancelEdit,
+                  }, '取消')
+                : h('button', {
+                    type: 'button', className: 'dmf-btn dmf-btn-ghost dmf-btn-small',
+                    disabled: !sel,
+                    onClick: function () { setTick(function (v) { return v + 1; }); },
+                  }, '重新读取'),
+              edit.active ? null : h('button', {
+                type: 'button', className: 'dmf-btn dmf-btn-ghost dmf-btn-small',
+                disabled: !canEdit,
+                title: canEdit ? '编辑文件内容' : (file.data && file.data.truncated ? '文件过长，请在磁盘上编辑' : '当前文件不可编辑'),
+                onClick: beginEdit,
+              }, '编辑')
+            )
           ),
           previewContent
         );
@@ -1340,11 +1444,18 @@
         '.dmf-content-settings .dmf-settings{width:100%;max-width:820px}',
         '.dmf-preview-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex:none}',
         '.dmf-breadcrumb{font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary,#a9adb8);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}',
-        '.dmf-preview{display:flex;flex-direction:column;gap:8px;min-width:0;flex:1}',
+        '.dmf-preview-actions{display:flex;align-items:center;gap:4px;flex:none}',
+        '.dmf-preview{display:flex;flex-direction:column;gap:8px;min-width:0;min-height:0;flex:1}',
         '.dmf-preview-meta{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:11px;color:var(--dsw-alias-label-tertiary,#7d8290);line-height:16px}',
         '.dmf-preview-path{font-family:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace;font-size:11px;color:var(--dsw-alias-label-tertiary,#8a8f9a);word-break:break-all}',
         '.dmf-preview-stats{flex:none}',
-        '.dmf-file-content{margin:0;padding:12px 14px;border:1px solid var(--dsw-alias-border-subtle,#2c2f36);border-radius:10px;background:var(--dsw-alias-bg-layer-2,#1e2026);color:var(--dsw-alias-label-primary,#e8e9ed);font-family:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace;font-size:12px;line-height:1.55;white-space:pre-wrap;word-break:break-word;overflow:auto;tab-size:2}',
+        '.dmf-file-content{margin:0;padding:12px 14px;border:1px solid var(--dsw-alias-border-subtle,#2c2f36);border-radius:10px;background:var(--dsw-alias-bg-layer-2,#1e2026);color:var(--dsw-alias-label-primary,#e8e9ed);font-family:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace;font-size:12px;line-height:1.55;white-space:pre-wrap;word-break:break-word;overflow:auto;tab-size:2;flex:1;min-height:0}',
+        '.dmf-editor{flex:1;min-height:200px;width:100%;padding:12px 14px;border:1px solid var(--dsw-alias-border-l2,#3a3d45);border-radius:10px;background:var(--dsw-alias-bg-layer-2,#1e2026);color:var(--dsw-alias-label-primary,#e8e9ed);font-family:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace;font-size:12px;line-height:1.55;tab-size:2;resize:none;outline:none;box-sizing:border-box;white-space:pre;overflow:auto}',
+        '.dmf-editor:focus{border-color:var(--dsw-alias-link,#7aa2ff)}',
+        '.dmf-editor-foot{display:flex;align-items:center;justify-content:space-between;gap:10px;flex:none}',
+        '.dmf-editor-status{font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary,#7d8290)}',
+        '.dmf-editor-status.is-error{color:var(--dsw-alias-state-error-primary,#ff8f8f)}',
+        '.dmf-edit-notice{color:var(--dsw-alias-state-success-primary,#6fd39a)}',
         '.dmf-empty{display:flex;align-items:center;justify-content:center;gap:8px;padding:18px;font-size:12.5px;color:var(--dsw-alias-label-secondary,#a9adb8)}',
         '.dmf-empty-main{flex:1;flex-direction:column;text-align:center;gap:6px}',
         '.dmf-empty-title{font-size:13px;font-weight:600;color:var(--dsw-alias-label-primary,#e8e9ed)}',
@@ -1438,6 +1549,9 @@
         '.dmf-import-result-badge.is-created,.dmf-import-result-badge.is-updated{color:var(--dsw-alias-state-success-primary,#6fd39a);border-color:var(--dsw-alias-state-success-border,rgba(70,180,120,.3))}',
         '.dmf-import-result-badge.is-skipped{color:var(--dsw-alias-state-warn-label,#f0c36a);border-color:var(--dsw-alias-state-warn-border,rgba(220,160,40,.35))}',
         '.dmf-import-result-badge.is-failed{color:var(--dsw-alias-state-error-primary,#ff8f8f);border-color:var(--dsw-alias-state-error-border,rgba(224,84,84,.35))}',
+        '.dmf-path-row{display:flex;align-items:center;gap:8px}',
+        '.dmf-path-row .dmf-input{flex:1;min-width:0}',
+        '.dmf-path-pick{flex:none;white-space:nowrap}',
         'select.dmf-input{height:32px}',
         '@media (max-width: 720px){.dmf-sidebar{width:220px}.dmf-body{flex-direction:column}.dmf-sidebar{width:100%;max-height:38%;border-right:0;border-bottom:1px solid var(--dsw-alias-border-subtle,#2c2f36)}}',
       ].join('\n');

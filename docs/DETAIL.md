@@ -117,12 +117,12 @@ metadata:
 
 - `export const inject = ['tools', 'systemPrompt', 'webServer', 'connection']`：使用 tools、systemPrompt 与 Web RPC 挂载所需服务（Web profile 中 `webServer`/`connection` 由宿主提供）。
 - `apply(ctx, config)` 中先读取设置文件（`settingsFilePath`，默认 `$DSH_HOME/profiles/<profile>/dsh-memory-files.settings.json`）并与静态配置合并出运行时 `liveConfig`；再通过 `ctx.effect` 注册 section、五个工具、`agent/pre-step` 监听与 host RPC（`installMemoryRpc`，优先挂 `webServer.register({kind:'prefix', path:'/dsh-memory-files', ...})`，回退 `connection.rpc.handle`，信任栅栏复用 `connection.requestRejection` 或仅放行 loopback 同源），返回统一清理函数；插件卸载/禁用时自动撤销（监听器、工具、路由全部清理）。
-- memory RPC 端点：`memory.overview`（设置默认值/实际值、目录根、全局/项目/工作区规则概览）、`memory.file`（读取 memory/索引/规则文件正文，路径白名单校验）、`memory.settings.save`（校验设置；改 root/globalDir/projectsDir 且旧目录有文件时先返回迁移计划，需 `decision='migrate'|'keep'`；`migrate` 逐项复制并逐字节校验后删除旧目录，再写设置文件并热更新 `liveConfig`）、`memory.import.sources`（发现 Qoder 全局/项目记忆来源）、`memory.import.scan`（扫描来源中可导入文件，标记新增/已存在与是否需路径改写）、`memory.import.run`（执行适配导入或原样复制：写入目标目录、更新目标 `MEMORY.md` 索引，导入项目记忆时刷新对应工作区规则；可选覆盖，不修改源目录）。
+- memory RPC 端点：`memory.overview`（设置默认值/实际值、目录根、全局/项目/工作区规则概览）、`memory.file`（读取 memory/索引/规则文件正文，路径白名单校验，返回 `truncated`/`editable`；仅未截断的 `.md` 文件可编辑）、`memory.file.save`（保存面板编辑的 Markdown 记忆文件：校验内容字符串/长度上限/无空字节、目标 `.md` 存在且非截断，原子写回；内容有变更时刷新对应工作区规则并返回 `changed`/`rulesSynced`）、`memory.settings.save`（校验设置；改 root/globalDir/projectsDir 且旧目录有文件时先返回迁移计划，需 `decision='migrate'|'keep'`；`migrate` 逐项复制并逐字节校验后删除旧目录，再写设置文件并热更新 `liveConfig`）、`memory.import.sources`（发现 Qoder 全局/项目记忆来源）、`memory.import.scan`（扫描来源中可导入文件，标记新增/已存在与是否需路径改写）、`memory.import.run`（执行适配导入或原样复制：写入目标目录、更新目标 `MEMORY.md` 索引，导入项目记忆时刷新对应工作区规则；可选覆盖，不修改源目录）。
 - Web 客户端（`client/client.js`，`dsh.client.platform=web`，注入 connection/ui-slots/ui-layout/ui-settings）：
   - `sidebar.panellist` 注册「记忆管理」入口（`order: 40`，`sidebarPosition=top` 时）点击 `layout.selectPanel('dsh-memory-files')` 打开 `main` 面板；
   - `sidebarPosition=bottom` 时改为 `sidebar.footer.action` 插槽（设置按钮上方），保存设置后立即销毁旧入口并在新位置注册；
   - `settings.section` 注册「长期记忆」设置页：目录、注入/自动同步开关、工作区规则与上限、侧边栏位置（上/下）；修改目录且有旧文件时弹出迁移确认框；保存后通过 RPC 结果刷新配置并即时切换入口位置；
-  - 管理面板左侧按「全局记忆 / 项目记忆 / 工作区规则」分组列出条目/文件（含 MEMORY.md 与 rules.md），每个分组标题前有可点击的折叠/展开箭头，右侧只读显示正文；顶部「导入」页提供从其他记忆系统（当前为 Qoder）导入全局记忆、项目记忆的界面；不提供写入/删除操作。
+  - 管理面板左侧按「全局记忆 / 项目记忆 / 工作区规则」分组列出条目/文件（含 MEMORY.md 与 rules.md），**三个分组默认折叠**，点击分组标题或箭头展开/收起；右侧默认只读显示正文，可编辑的 `.md` 文件点击「编辑」进入全高编辑区（`textarea.dmf-editor`，自适应面板高度），底部显示未修改/已修改/保存中/保存失败状态与「保存」「取消」按钮，保存调用 `memory.file.save` 写回并刷新文件内容与规则同步结果；`state.json`、被截断的大文件不提供编辑；不提供新建/删除操作。顶部「导入」页提供从其他记忆系统（当前为 Qoder）导入全局记忆、项目记忆的界面；设置页的目录输入行提供「选择文件夹」按钮（宿主支持 `pickDirectory` 时调用系统目录选择器回填路径，不支持时提示手动输入）。
 - 不做自动反思/自动写入记忆、不依赖 meow-memory 的 SQLite 数据库；只按上述触发生成/更新工作区规则索引文件。
 - 无外部服务、无网络请求、无后台定时器；只在用户主动要求更新工作区规则或手动调用 `memory_workspace_rules` 时读写规则文件。
 
