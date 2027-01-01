@@ -11,6 +11,7 @@ import {
   publicSettings,
   removeMigratedOldDirs,
   resolveRoots,
+  samePath,
   settingsFilePath,
   validateSettingsPatch,
   writeSavedSettings,
@@ -141,6 +142,236 @@ function workspaceSlug(workspace) {
   return slug
 }
 
+const WINDOWS_RESERVED_FOLDER = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i
+
+/** 清洗项目标题作为文件夹前缀：保留中文/字母/数字，去掉 Windows 非法字符与首尾点/横线。 */
+function sanitizeFolderTitle(value) {
+  let text = singleLine(value)
+  if (text === '') return ''
+  text = text.replace(/[<>:"/\\|?*\u0000-\u001f]/g, '-')
+  text = text.replace(/\s+/g, '-').replace(/-+/g, '-')
+  text = text.replace(/^[.\-]+|[.\-]+$/g, '')
+  if (text === '') return ''
+  if (WINDOWS_RESERVED_FOLDER.test(text)) text = `_${text}`
+  return text.slice(0, 80).replace(/[.\-\s]+$/g, '')
+}
+
+/** 工作区项目记忆/工作区规则文件夹名：`<项目标题>-<工作区ID>`，一眼可辨且不丢失隔离 ID。 */
+function workspaceFolderName(title, slug) {
+  const id = String(slug ?? '').trim().replace(/[<>:"/\\|?*\u0000-\u001f]/g, '-')
+  const titlePart = sanitizeFolderTitle(title)
+  if (id === '') return titlePart || 'project'
+  if (titlePart === '' || titlePart.toLowerCase() === id.toLowerCase()) return id
+  return `${titlePart}-${id}`
+}
+
+function findWorkspaceProjectFolder(roots, workspaceId) {
+  try {
+    if (!fs.existsSync(roots.projectsDir)) return null
+    for (const entry of fs.readdirSync(roots.projectsDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue
+      const meta = readProjectMetadata(path.join(roots.projectsDir, entry.name))
+      if (typeof meta?.id === 'string' && meta.id === workspaceId) return entry.name
+    }
+  } catch { /* optional */ }
+  return null
+}
+
+/**
+ * 兼容迁移：旧版工作区记忆/工作区规则目录名就是工作区 ID（无项目标题）。
+ * 仅当目录名仍等于工作区 ID 时，重命名为 `<项目标题>-<工作区ID>`；
+ * 同步更新规则 state.json（workspaceSlug/rulesFile）与 rules.md 中的项目索引路径。
+ * 项目标题后续变化（`<旧标题>-<ID>` → `<新标题>-<ID>`）由 reconcileWorkspaceTitle 处理。
+ */
+function migrateWorkspaceFolders(roots) {
+  const renamed = new Map()
+  try {
+    if (fs.existsSync(roots.projectsDir)) {
+      for (const entry of fs.readdirSync(roots.projectsDir, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue
+        const folder = entry.name
+        const oldDir = path.join(roots.projectsDir, folder)
+        const meta = readProjectMetadata(oldDir)
+        const id = typeof meta?.id === 'string' && meta.id.trim() !== '' ? meta.id.trim() : ''
+        const title = typeof meta?.title === 'string' && meta.title.trim() !== '' ? singleLine(meta.title) : ''
+        if (!id || !title || folder !== id) continue
+        const expected = workspaceFolderName(title, id)
+        if (!expected || expected === folder) continue
+        const newDir = path.join(roots.projectsDir, expected)
+        if (fs.existsSync(newDir)) continue
+        try {
+          fs.renameSync(oldDir, newDir)
+          renamed.set(folder, expected)
+        } catch { /* ignore locked/unavailable dirs */ }
+      }
+    }
+    if (fs.existsSync(roots.workspaceRulesDir)) {
+      for (const entry of fs.readdirSync(roots.workspaceRulesDir, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue
+        const folder = entry.name
+        if (folder.startsWith('cwd-')) continue
+        const dir = path.join(roots.workspaceRulesDir, folder)
+        const state = readWorkspaceState(path.join(dir, WORKSPACE_RULES_STATE_FILE))
+        const id = typeof state?.workspaceId === 'string' && state.workspaceId.trim() !== ''
+          ? state.workspaceId.trim()
+          : ''
+        if (!id) continue
+        // 只迁移旧版无标题目录（文件夹名即工作区 ID）；已有标题/自定义名不动
+        if (folder !== id) continue
+        const title = typeof state?.title === 'string' && state.title.trim() !== '' ? singleLine(state.title) : ''
+        const projectFolder = findWorkspaceProjectFolder(roots, id)
+        let expected = projectFolder || (title ? workspaceFolderName(title, id) : '')
+        if (!expected && renamed.has(folder)) expected = renamed.get(folder)
+        if (!expected || expected === folder) continue
+        const newDir = path.join(roots.workspaceRulesDir, expected)
+        if (fs.existsSync(newDir)) continue
+        try {
+          fs.renameSync(dir, newDir)
+          const newStateFile = path.join(newDir, WORKSPACE_RULES_STATE_FILE)
+          const newRulesFile = path.join(newDir, WORKSPACE_RULES_MD)
+          const oldState = readWorkspaceState(newStateFile)
+          if (oldState && typeof oldState === 'object') {
+            atomicWrite(newStateFile, `${JSON.stringify({ ...oldState, workspaceSlug: expected, rulesFile: newRulesFile }, null, 2)}\n`)
+          }
+          if (fs.existsSync(newRulesFile)) {
+            const oldProjectDir = path.join(roots.projectsDir, folder)
+            const newProjectDir = path.join(roots.projectsDir, expected)
+            const raw = fs.readFileSync(newRulesFile, 'utf8')
+            const updated = raw.split(oldProjectDir).join(newProjectDir)
+            if (updated !== raw) atomicWrite(newRulesFile, updated)
+          }
+        } catch { /* ignore locked/unavailable dirs */ }
+      }
+    }
+  } catch { /* ignore migration failures; callers fall back to scan */ }
+  return renamed
+}
+
+/**
+ * 项目标题变更后，把该工作区规则目录同步到新标题：
+ * 目录名改为 `<新标题>-<工作区ID>`，并同步 state.json（title/workspaceSlug/rulesFile/generatedAt）
+ * 与 rules.md 头部标题/路径。目标目录已存在（冲突）或改名失败时跳过，保留原目录。
+ */
+function applyWorkspaceTitleToRules(roots, workspaceId, rawId, title, projectFolder) {
+  try {
+    if (!fs.existsSync(roots.workspaceRulesDir)) return null
+    const dirs = fs.readdirSync(roots.workspaceRulesDir, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && !entry.name.startsWith('cwd-'))
+      .map((entry) => entry.name)
+    for (const folder of dirs) {
+      const dir = path.join(roots.workspaceRulesDir, folder)
+      const stateFile = path.join(dir, WORKSPACE_RULES_STATE_FILE)
+      const state = readWorkspaceState(stateFile)
+      if (!state) continue
+      const stateId = typeof state.workspaceId === 'string' && state.workspaceId.trim() !== '' ? state.workspaceId.trim() : ''
+      if (stateId !== rawId) continue
+      const expected = projectFolder || workspaceFolderName(title, workspaceId)
+      if (!expected) continue
+      let targetDir = dir
+      let targetFolder = folder
+      let renamedFrom = null
+      if (folder !== expected) {
+        const newDir = path.join(roots.workspaceRulesDir, expected)
+        if (fs.existsSync(newDir)) continue
+        try {
+          fs.renameSync(dir, newDir)
+        } catch {
+          continue
+        }
+        targetDir = newDir
+        targetFolder = expected
+        renamedFrom = folder
+      }
+      const rulesFile = path.join(targetDir, WORKSPACE_RULES_MD)
+      const entries = Object.values(isObject(state.entries) ? state.entries : {})
+        .filter((entry) => isObject(entry) && typeof entry.scope === 'string')
+        .map((entry) => ({ ...entry, triggers: Array.isArray(entry.triggers) ? entry.triggers : [] }))
+      const projectSlug = projectFolder || expected
+      const projectDir = path.join(roots.projectsDir, projectSlug)
+      const projectInfo = {
+        kind: 'workspace',
+        workspaceId: rawId,
+        slug: projectSlug,
+        title,
+        display: title,
+        dir: projectDir,
+        index: path.join(projectDir, 'MEMORY.md'),
+      }
+      const titleChanged = state.title !== title || state.workspaceSlug !== targetFolder
+      const generatedAt = renamedFrom || titleChanged
+        ? new Date().toISOString()
+        : (typeof state.generatedAt === 'string' ? state.generatedAt : new Date().toISOString())
+      const markdown = renderWorkspaceRulesMarkdown(entries, projectInfo, roots, generatedAt)
+      writeWorkspaceRulesMarkdown(rulesFile, markdown)
+      const nextState = {
+        ...state,
+        workspaceId: rawId,
+        workspaceSlug: targetFolder,
+        title,
+        rulesFile,
+        generatedAt,
+      }
+      try {
+        if (JSON.stringify(state) !== JSON.stringify(nextState)) {
+          atomicWrite(path.join(targetDir, WORKSPACE_RULES_STATE_FILE), `${JSON.stringify(nextState, null, 2)}\n`)
+        }
+      } catch { /* state is best-effort */ }
+      return { folder: targetFolder, renamedFrom, rulesFile }
+    }
+  } catch { /* best-effort: title sync must not break reads/writes */ }
+  return null
+}
+
+/**
+ * 项目标题变化后重命名工作区记忆目录与工作区规则目录（`<旧标题>-<ID>` → `<新标题>-<ID>`）：
+ * - 记忆目录按 project.json 中的工作区 ID 匹配，改名后同步 project.json 的 title；
+ * - 规则目录按 state.json 的 workspaceId 匹配，改名后同步 state.json 与 rules.md；
+ * - 目标目录已存在时跳过改名，避免覆盖已有数据。
+ */
+function reconcileWorkspaceTitle(roots, workspaceId, rawTitle) {
+  const rawId = typeof workspaceId === 'string' ? workspaceId.trim() : ''
+  if (rawId === '') return null
+  const title = singleLine(rawTitle || '')
+  if (title === '') return null
+  const idSlug = workspaceSlug({ id: rawId })
+  if (!idSlug) return null
+  const expected = workspaceFolderName(title, idSlug)
+  if (!expected) return null
+  let projectFolder = findWorkspaceProjectFolder(roots, rawId)
+  let projectRenamedFrom = null
+  if (projectFolder && projectFolder !== expected) {
+    const oldDir = path.join(roots.projectsDir, projectFolder)
+    const newDir = path.join(roots.projectsDir, expected)
+    if (!fs.existsSync(newDir)) {
+      try {
+        fs.renameSync(oldDir, newDir)
+        projectRenamedFrom = projectFolder
+        projectFolder = expected
+      } catch { /* keep old folder when rename fails */ }
+    }
+  }
+  if (projectFolder) {
+    const meta = readProjectMetadata(path.join(roots.projectsDir, projectFolder)) || {}
+    if (meta.title !== title) {
+      try {
+        atomicWrite(
+          path.join(roots.projectsDir, projectFolder, 'project.json'),
+          `${JSON.stringify({ ...meta, id: rawId, title, updatedAt: new Date().toISOString() }, null, 2)}\n`,
+        )
+      } catch { /* metadata is best-effort */ }
+    }
+  }
+  const rules = applyWorkspaceTitleToRules(roots, idSlug, rawId, title, projectFolder || expected)
+  if (!projectRenamedFrom && !rules) return null
+  return {
+    folder: projectFolder || expected,
+    title,
+    projectRenamedFrom,
+    rulesFolder: rules?.folder ?? null,
+    rulesRenamedFrom: rules?.renamedFrom ?? null,
+  }
+}
+
 function resolveProject(projectsDir, cwd) {
   if (typeof cwd !== 'string' || cwd.trim() === '') return null
   let dir = path.resolve(cwd)
@@ -161,6 +392,10 @@ function workspaceForSession(ctx, session) {
   let registry
   try { registry = ctx?.get?.('workspaceRegistry') } catch { registry = undefined }
   if (!registry || typeof registry.resolveBySession !== 'function') return null
+  let agents
+  try {
+    agents = ctx?.agents ?? ctx?.get?.('agents')
+  } catch { agents = undefined }
   const chain = []
   const seen = new Set()
   let current = session
@@ -170,9 +405,14 @@ function workspaceForSession(ctx, session) {
     seen.add(id)
     chain.push(id)
     const parentId = current?.header?.parentSession
-    current = typeof parentId === 'string' && parentId !== ''
-      ? { id: parentId, header: { id: parentId } }
-      : undefined
+    if (typeof parentId !== 'string' || parentId === '') break
+    // 会话 header 只记录直接父会话 id；通过 agents 服务取父会话对象，才能继续向上追溯多级祖先。
+    let parentAgent
+    try { parentAgent = typeof agents?.get === 'function' ? agents.get(parentId) : undefined } catch { parentAgent = undefined }
+    const parentSession = parentAgent?.session
+    current = parentSession && typeof parentSession === 'object'
+      ? parentSession
+      : { id: parentId, header: { id: parentId } }
   }
   for (const id of chain) {
     try {
@@ -320,6 +560,8 @@ function parseFrontmatter(raw) {
         fm.name = unquote(value)
       } else if (key === 'description') {
         fm.description = unquote(value)
+      } else if (key === 'type') {
+        fm.type = unquote(value)
       } else if (key === 'triggers') {
         const trimmed = value.trim()
         if (trimmed === '') {
@@ -396,10 +638,11 @@ function normalizeEntryName(value, forWrite) {
   let s = String(value ?? '').trim()
   if (s === '') throw new Error('name 不能为空')
   if (/[\\/]/.test(s) || s.includes('..')) throw new Error('name 只能是条目文件名/名称，不能包含路径分隔符或 ..')
+  if (/[<>:"|?*\u0000-\u001f]/.test(s)) throw new Error('name 不能包含 < > : " | ? * 或控制字符')
   if (s.toLowerCase().endsWith('.md')) s = s.slice(0, -3)
   if (s.toLowerCase() === 'memory') throw new Error('MEMORY.md 是索引文件，不能作为条目名')
-  if (forWrite && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/.test(s)) {
-    throw new Error('name 需为 ASCII slug（字母/数字/点/下划线/短横线，首字符为字母或数字，最长 120 字符）')
+  if (forWrite && !/^[a-z0-9][a-z0-9_-]{0,119}$/.test(s)) {
+    throw new Error('name 需为 ASCII slug（小写字母/数字/下划线/短横线，首字符为小写字母或数字，最长 120 字符，不能含大写字母或点）')
   }
   if (s === '') throw new Error('name 不能为空')
   return `${s}.md`
@@ -410,6 +653,22 @@ function normalizeLinkTarget(link) {
   if (target.startsWith('<') && target.endsWith('>')) target = target.slice(1, -1)
   target = target.split('#')[0].split('?')[0].replace(/\\/g, '/')
   return target.slice(target.lastIndexOf('/') + 1)
+}
+
+/**
+ * 索引条目链接的键：只认当前目录下的条目文件（`xxx.md` 或 `./xxx.md`）。
+ * URL、子目录文档链接、非 Markdown 链接返回 null，避免增删/刷新对账时误删用户自己的链接。
+ */
+function indexEntryKey(link) {
+  let target = String(link ?? '').trim()
+  if (target.startsWith('<') && target.endsWith('>')) target = target.slice(1, -1)
+  if (/^[a-z][a-z0-9+.-]*:/i.test(target)) return null
+  target = target.split('#')[0].split('?')[0].replace(/\\/g, '/').trim()
+  while (target.startsWith('./')) target = target.slice(2)
+  if (target === '' || target.includes('/')) return null
+  if (!/\.md$/i.test(target)) return null
+  if (target.toLowerCase() === 'memory.md') return null
+  return target.toLowerCase()
 }
 
 function countOccurrences(haystack, needle) {
@@ -647,25 +906,28 @@ function updateIndex(indexFile, scope, fileName, title, description, mode) {
     const before = lines.length
     lines = lines.filter((line) => {
       const match = linkLinePattern.exec(line)
-      return !(match && normalizeLinkTarget(match[2]).toLowerCase() === targetLower)
+      return !(match && indexEntryKey(match[2]) === targetLower)
     })
     changed = lines.length !== before
   } else {
     let found = false
     for (let i = 0; i < lines.length; i += 1) {
       const match = linkLinePattern.exec(lines[i])
-      if (!match || normalizeLinkTarget(match[2]).toLowerCase() !== targetLower) continue
+      if (!match || indexEntryKey(match[2]) !== targetLower) continue
       found = true
+      const rest = match[3]
+      const titleText = singleLine(title)
+      const nextTitle = titleText !== '' ? sanitizeLinkTitle(titleText) : match[1]
+      const linkBase = `- [${nextTitle}](${match[2]})`
+      let next = lines[i]
       if (desc !== '') {
-        const rest = match[3]
-        const base = rest.match(/^\s+[—–-]\s+/)
-          ? lines[i].slice(0, lines[i].length - rest.length)
-          : lines[i].replace(/\s+$/, '')
-        const next = `${base} — ${desc}`
-        if (next !== lines[i]) {
-          lines[i] = next
-          changed = true
-        }
+        next = `${linkBase} — ${desc}`
+      } else if (nextTitle !== match[1]) {
+        next = `${linkBase}${rest}`
+      }
+      if (next !== lines[i]) {
+        lines[i] = next
+        changed = true
       }
       break
     }
@@ -939,12 +1201,16 @@ function workspaceRulesMaxTriggers(cfg) {
 
 function projectForWorkspace(ctx, workspace, roots) {
   if (!isObject(workspace) || typeof workspace.id !== 'string' || workspace.id === '') return null
-  const slug = workspaceSlug(workspace)
-  if (!slug) return null
-  const dir = path.join(roots.projectsDir, slug)
+  const idSlug = workspaceSlug(workspace)
+  if (!idSlug) return null
   const title = typeof workspace.title === 'string' && workspace.title.trim() !== ''
     ? singleLine(workspace.title)
-    : slug
+    : idSlug
+  migrateWorkspaceFolders(roots)
+  reconcileWorkspaceTitle(roots, workspace.id, title)
+  const existingFolder = findWorkspaceProjectFolder(roots, workspace.id)
+  const slug = existingFolder || workspaceFolderName(title, idSlug)
+  const dir = path.join(roots.projectsDir, slug)
   return {
     kind: 'workspace',
     workspaceId: workspace.id,
@@ -967,7 +1233,15 @@ function workspaceRulesFolderName(project) {
 }
 
 function workspaceRulesFiles(project, roots) {
-  const dir = path.join(roots.workspaceRulesDir, workspaceRulesFolderName(project))
+  let folder = workspaceRulesFolderName(project)
+  // 无 project.json 的 cwd 回退项目若本就有同名规则目录（如 p1），沿用原目录而非另建 cwd-p1
+  if (project.kind !== 'workspace' && typeof project.slug === 'string' && project.slug !== '' && project.slug !== folder) {
+    const legacyDir = path.join(roots.workspaceRulesDir, project.slug)
+    try {
+      if (fs.existsSync(path.join(legacyDir, WORKSPACE_RULES_STATE_FILE)) || fs.existsSync(path.join(legacyDir, WORKSPACE_RULES_MD))) folder = project.slug
+    } catch { /* keep default folder */ }
+  }
+  const dir = path.join(roots.workspaceRulesDir, folder)
   return {
     dir,
     rulesFile: path.join(dir, WORKSPACE_RULES_MD),
@@ -1053,8 +1327,9 @@ function syncWorkspaceRulesForProject(ctx, config, project, options = {}) {
     const key = `${entry.scope}:${entry.file.toLowerCase()}`
     const signature = `${Math.round(entry.mtimeMs)}:${entry.size ?? 0}`
     const prev = prevEntries[key]
-    const reusable = !options.refresh
+    const reusable = !options.refresh && !options.force
       && prevState?.version === WORKSPACE_RULES_STATE_VERSION
+      && prevState?.maxTriggers === maxTriggers
       && prev
       && prev.signature === signature
       && typeof prev.title === 'string'
@@ -1097,6 +1372,7 @@ function syncWorkspaceRulesForProject(ctx, config, project, options = {}) {
   const writeResult = writeWorkspaceRulesMarkdown(rulesFile, markdown)
   const nextState = {
     version: WORKSPACE_RULES_STATE_VERSION,
+    maxTriggers,
     workspaceId: project.workspaceId ?? null,
     workspaceSlug: project.slug,
     title: project.title,
@@ -1250,7 +1526,7 @@ function detectWorkspaceRulesTrigger(messages) {
 function makeWorkspaceRulesTool(ctx, config) {
   return {
     name: 'memory_workspace_rules',
-    description: '更新或查看当前会话所属工作区的工作区规则（写入工作区规则独立目录下按工作区 ID 分文件夹存放的规则文件：记忆根目录/workspace-rules/<工作区ID>/rules.md，不放在项目记忆目录；只保存全局记忆与本工作区项目记忆的索引、主题和触发词，规则强制执行；按工作区 ID 隔离，不会写入或读取其他工作区的规则，也不改动工作区 AGENTS.md）。用户说「更新工作区规则」「刷新工作区规则」「同步工作区规则」时调用 action=sync；action=status 只查看状态不写入。',
+    description: '更新或查看当前会话所属工作区的工作区规则（写入独立的规则目录：记忆根目录/workspace-rules/<项目标题-工作区ID>/rules.md，未关联项目时用 workspace-rules/cwd-<目录标识>/rules.md；不放在项目记忆目录；只保存全局记忆与本工作区项目记忆的索引、主题和触发词，规则强制执行；按工作区隔离，不会写入或读取其他工作区的规则，也不改动工作区 AGENTS.md）。用户说「更新工作区规则」「刷新工作区规则」「同步工作区规则」时调用 action=sync；action=status 只查看状态不写入。',
     parameters: {
       type: 'object',
       additionalProperties: true,
@@ -1310,7 +1586,7 @@ function buildPromptText(ctx, config, context) {
     '5. 用户说“新会话载入 / 加载数据 / 载入数据”时：索引已自动注入，简短回执已加载的全局（和当前项目）索引，并说明需要哪条正文时会用 memory_read 读取；索引已读 ≠ 条目正文已读。不要要求用户再手动触发加载索引。',
     '6. `scope=project` 的读写只作用于当前会话所属的 DSH 项目（工作区）的独立记忆；不同 DSH 项目即使目录相同也彼此隔离，子代理继承父会话的项目。当前会话未关联项目且没有项目记忆目录时只有全局记忆可用；不要读取或写入其他项目的项目记忆。',
     '7. 删除记忆：仅在用户明确要求遗忘/删除某条记忆时调用 `memory_forget`（会删除条目文件并从索引移除链接）。',
-    '8. 工作区规则由本插件按工作区独立维护（工作区规则单独存放于工作区规则目录，每个工作区一个独立文件夹，按工作区 ID 隔离、不同工作区遵守内容不同，不放在项目记忆目录，不改动 AGENTS.md），只包含全局记忆与本工作区项目记忆的索引、主题和触发词；**工作区规则为强制执行**：命中触发词或主题时必须按索引实际读取对应记忆正文并执行，不得只凭摘要行动。新会话创建、每轮提示组装、写入/删除记忆和后台定时都不会自动刷新规则文件；仅当用户明确要求「更新/刷新/同步工作区规则」时，调用 `memory_workspace_rules`（action=sync）主动同步。',
+    '8. 工作区规则由本插件按工作区独立维护（工作区规则单独存放于工作区规则目录，每个工作区一个独立文件夹，按工作区 ID 隔离、不同工作区遵守内容不同，不放在项目记忆目录，不改动 AGENTS.md），只包含全局记忆与本工作区项目记忆的索引、主题和触发词；**工作区规则为强制执行**：命中触发词或主题时必须按索引实际读取对应记忆正文并执行，不得只凭摘要行动。新会话创建、每轮提示组装和后台定时不会自动刷新规则文件；在记忆管理界面编辑/删除记忆文件或点击「刷新」时，插件会同步更新索引与规则文件；开启 autoSync 时通过工具写入/删除记忆后也会自动同步。用户明确要求「更新/刷新/同步工作区规则」时，调用 `memory_workspace_rules`（action=sync）主动同步。保存记忆目录设置（改根目录/子目录或迁移）后，插件会自动刷新已有工作区规则文件中的目录路径。',
     '',
   ]
   lines.push('## 全局记忆索引')
@@ -1334,12 +1610,12 @@ function buildPromptText(ctx, config, context) {
     lines.push('## 当前项目记忆索引')
     lines.push('（当前会话既未关联 DSH 项目也没有工作区目录；本会话只注入全局记忆索引。）')
   }
-  if (project) {
+  if (project && cfg.workspaceRules !== false) {
     const { rulesFile } = workspaceRulesFiles(project, roots)
     const rulesMaxChars = Number.isFinite(cfg.workspaceRulesMaxChars) && cfg.workspaceRulesMaxChars > 0
       ? Math.min(Math.floor(cfg.workspaceRulesMaxChars), 200000)
       : 30000
-    const rulesText = cfg.workspaceRules === false ? { exists: false, text: '' } : readIndexForPrompt(rulesFile, rulesMaxChars)
+    const rulesText = readIndexForPrompt(rulesFile, rulesMaxChars)
     lines.push('')
     lines.push('## 当前工作区规则（强制执行）')
     lines.push(`路径：${rulesFile}`)
@@ -1477,7 +1753,7 @@ function makeWriteTool(ctx, config) {
       properties: {
         scope: { type: 'string', enum: ['global', 'project'], description: '记忆范围：global（跨项目全局）或 project（当前 DSH 项目/工作区专属）' },
         name: { type: 'string', description: '条目文件名/名称（ASCII slug，不含 .md 亦可；同名则更新）' },
-        title: { type: 'string', description: '（可选）写入索引时显示的标题；更新已有索引项时保留原标题' },
+        title: { type: 'string', description: '（可选）写入索引时显示的标题；更新已有条目时若提供则同步更新索引链接标题，省略则保留原标题' },
         description: { type: 'string', description: '一句话描述（写入 frontmatter description 与索引摘要）；新建时省略则使用 name' },
         type: { type: 'string', enum: ['user', 'feedback', 'project', 'reference'], description: '记忆类型，默认 global=reference、project=project（或沿用已有条目的类型）' },
         triggers: { type: 'array', items: { type: 'string' }, description: '（可选）该条目的触发词列表：只用专用词/组合词，避免“测试/数据/规则/更新”等常规易混词；写入 frontmatter triggers，优先用于工作区规则索引' },
@@ -1554,6 +1830,7 @@ function makeWriteTool(ctx, config) {
         created: !existed,
         updated: existed,
         type: typeCandidate,
+        title: title || existingFm.title || entryName,
         description: singleLine(description),
         triggers,
         indexChanged: indexResult.changed,
@@ -1646,7 +1923,7 @@ function failResult(code, message, details) {
 
 function isInsideDir(child, parent) {
   const relative = path.relative(path.resolve(parent), path.resolve(child))
-  return relative !== '' && !relative.startsWith('..') && !path.isAbsolute(relative)
+  return relative !== '' && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)
 }
 
 function publicEntry(entry) {
@@ -1685,7 +1962,8 @@ function scanProjectDirs(roots) {
   const projects = dirs.map((slug) => {
     const dir = path.join(roots.projectsDir, slug)
     const meta = readProjectMetadata(dir)
-    const workspaceId = typeof meta?.id === 'string' && meta.id !== '' ? meta.id : (slug.startsWith('cwd-') ? null : slug)
+    // 只有带 project.json（含工作区 ID）的目录才算已关联 DSH 工作区项目；无元数据的旧目录按 cwd 回退处理
+    const workspaceId = typeof meta?.id === 'string' && meta.id !== '' ? meta.id : null
     const title = typeof meta?.title === 'string' && meta.title.trim() !== '' ? singleLine(meta.title) : slug
     const indexFile = path.join(dir, 'MEMORY.md')
     return {
@@ -1733,8 +2011,9 @@ function scanRuleDirs(roots) {
       dir,
       rulesFile,
       stateFile,
-      rulesExists: fs.readdirSync(dir).includes(WORKSPACE_RULES_MD),
-      stateExists: fs.readdirSync(dir).includes(WORKSPACE_RULES_STATE_FILE),
+      rulesExists: fs.existsSync(rulesFile),
+      stateExists: fs.existsSync(stateFile),
+      stateValid: isObject(state),
       generatedAt: typeof state?.generatedAt === 'string' ? state.generatedAt : null,
       totalGlobal: globalCount,
       totalProject: projectCount,
@@ -1745,8 +2024,28 @@ function scanRuleDirs(roots) {
   return rules
 }
 
-function buildOverview(config, meta = {}) {
+/** 设置页/概览加载时，按工作区注册表的当前标题补做目录改名（注册表不可用时跳过）。 */
+function reconcileWorkspaceTitlesFromRegistry(roots, ctx) {
+  try {
+    const registry = ctx?.get?.('workspaceRegistry')
+    if (!registry || typeof registry.list !== 'function') return
+    let list = registry.list()
+    if (isObject(list)) list = Object.values(list)
+    if (!Array.isArray(list)) return
+    for (const workspace of list) {
+      if (!isObject(workspace) || typeof workspace.id !== 'string' || workspace.id.trim() === '') continue
+      if (typeof workspace.title !== 'string' || workspace.title.trim() === '') continue
+      try {
+        reconcileWorkspaceTitle(roots, workspace.id, workspace.title)
+      } catch { /* best-effort */ }
+    }
+  } catch { /* optional service */ }
+}
+
+function buildOverview(config, meta = {}, ctx) {
   const roots = resolveRoots(config)
+  migrateWorkspaceFolders(roots)
+  reconcileWorkspaceTitlesFromRegistry(roots, ctx)
   const globalIndexFile = path.join(roots.globalDir, 'MEMORY.md')
   return {
     settings: publicSettings(config),
@@ -2017,8 +2316,14 @@ function saveMemorySettings(liveConfig, state, payload = {}) {
   const { settings: normalized } = validateSettingsPatch(payload.settings, liveConfig)
   const mergedSaved = { ...(state.savedSettings || {}), ...normalized }
   const candidateConfig = buildEffectiveConfig(state.baseConfig, mergedSaved)
+  const rulesConfigChanged = ['workspaceRulesMaxTriggers', 'workspaceRules']
+    .some((key) => publicSettings(candidateConfig)[key] !== publicSettings(liveConfig)[key])
   const oldRoots = resolveRoots(liveConfig)
   const newRoots = resolveRoots(candidateConfig)
+  // 子目录留空表示随根目录自动派生；保存时把实际生效路径回写，便于用户查看与后续单独修改。
+  mergedSaved.globalDir = newRoots.globalDir
+  mergedSaved.projectsDir = newRoots.projectsDir
+  mergedSaved.workspaceRulesDir = newRoots.workspaceRulesDir
   const plan = planMigration(oldRoots, newRoots)
   const meta = () => ({ settingsFile: state.settingsFile, loadError: null })
 
@@ -2044,6 +2349,10 @@ function saveMemorySettings(liveConfig, state, payload = {}) {
   if (plan.required && decision === 'migrate') {
     copyMigrationItems(plan.items)
   }
+  // 保存前自动创建根目录与三类记忆目录（已存在则忽略）
+  for (const dir of [newRoots.root, newRoots.globalDir, newRoots.projectsDir, newRoots.workspaceRulesDir]) {
+    fs.mkdirSync(dir, { recursive: true })
+  }
   writeSavedSettings(state.settingsFile, mergedSaved)
   for (const key of MANAGED_SETTINGS_KEYS) {
     if (Object.prototype.hasOwnProperty.call(mergedSaved, key)) liveConfig[key] = mergedSaved[key]
@@ -2063,12 +2372,43 @@ function saveMemorySettings(liveConfig, state, payload = {}) {
       warning,
     }
   }
+  // 根目录或任一子目录变更后，已有工作区规则文件头部的路径/生成时间要跟着刷新。
+  const metadataChanged = ['globalDir', 'projectsDir', 'workspaceRulesDir'].some((key) => !samePath(oldRoots[key], newRoots[key]))
+  let rulesRefreshed = []
+  let rulesRefreshWarning = null
+  if (metadataChanged || rulesConfigChanged) {
+    try {
+      if (rulesConfigChanged) {
+        // 触发词数量上限或规则开关变化时，必须按条目原文重新抽取触发词；
+        // state.json 里的旧 triggers 已被旧上限截断，仅重渲染 rules.md 无法恢复。
+        const reconciled = reconcileMemory(liveConfig)
+        rulesRefreshed = reconciled.rules.map((rule) => ({
+          folder: rule.folder,
+          workspaceId: rule.workspaceId,
+          rulesFile: rule.rulesFile,
+          ok: rule.ok,
+          error: rule.error,
+          changed: Boolean(rule.fileChanged || rule.entriesChanged),
+        }))
+      } else {
+        rulesRefreshed = refreshExistingWorkspaceRules(liveConfig)
+      }
+      const failed = rulesRefreshed.filter((item) => !item.ok)
+      if (failed.length > 0) {
+        rulesRefreshWarning = `有 ${failed.length} 份工作区规则刷新失败：${failed.map((item) => item.folder).join('、')}`
+      }
+    } catch (error) {
+      rulesRefreshWarning = `工作区规则路径刷新失败：${error instanceof Error ? error.message : String(error)}`
+    }
+  }
   return {
     saved: true,
     needsDecision: false,
     settings: publicSettings(liveConfig),
     roots: newRoots,
     migrated,
+    rulesRefreshed,
+    rulesRefreshWarning,
     overview: buildOverview(liveConfig, meta()),
   }
 }
@@ -2298,14 +2638,12 @@ function resolveImportTarget(roots, payload) {
   }
   const slug = String(target.slug ?? '').trim()
   if (slug === '') throw new Error('缺少目标项目 slug')
-  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/.test(slug)) throw new Error('目标项目 slug 只能包含字母、数字、点、下划线、短横线，且以字母或数字开头')
-  const dir = path.join(roots.projectsDir, slug)
-  if (!isInsideDir(dir, roots.projectsDir)) throw new Error('非法的目标项目目录')
-  const existing = scanProjectDirs(roots).find((project) => project.slug === slug) || null
+  migrateWorkspaceFolders(roots)
+  const existing = scanProjectDirs(roots).find((project) => project.slug === slug || project.workspaceId === slug) || null
   if (existing) {
     return {
       scope: 'project',
-      slug,
+      slug: existing.slug,
       dir: existing.dir,
       index: path.join(existing.dir, 'MEMORY.md'),
       label: `项目记忆 · ${existing.title || slug}`,
@@ -2313,6 +2651,7 @@ function resolveImportTarget(roots, payload) {
     }
   }
   if (target.create !== true) throw new Error('目标 DSH 项目不存在；如需新建，请填写项目名称与主目录')
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/.test(slug)) throw new Error('目标项目 slug 只能包含字母、数字、点、下划线、短横线，且以字母或数字开头')
   const title = singleLine(target.title || slug) || slug
   const mainDirectory = typeof target.mainDirectory === 'string' && target.mainDirectory.trim() !== ''
     ? path.resolve(target.mainDirectory.trim())
@@ -2320,21 +2659,22 @@ function resolveImportTarget(roots, payload) {
   const workspaceId = typeof target.workspaceId === 'string' && target.workspaceId.trim() !== ''
     ? target.workspaceId.trim()
     : (/^cwd-/.test(slug) ? null : slug)
+  const folder = workspaceId ? workspaceFolderName(title, workspaceSlug({ id: workspaceId })) : slug
+  const dir = path.join(roots.projectsDir, folder)
+  if (!isInsideDir(dir, roots.projectsDir)) throw new Error('非法的目标项目目录')
   const project = {
     kind: workspaceId ? 'workspace' : 'legacy',
     workspaceId,
-    slug,
+    slug: folder,
     title,
     display: title,
     mainDirectory,
     dir,
     index: path.join(dir, 'MEMORY.md'),
   }
-  ensureDir(dir)
-  if (workspaceId) writeProjectMetadata(project)
   return {
     scope: 'project',
-    slug,
+    slug: folder,
     dir,
     index: path.join(dir, 'MEMORY.md'),
     label: `项目记忆 · ${title}`,
@@ -2351,7 +2691,7 @@ function refreshRulesAfterImport(liveConfig, roots, target) {
     const projects = scanProjectDirs(roots)
     const refreshed = []
     for (const rule of scanRuleDirs(roots)) {
-      const project = projects.find((item) => item.slug === rule.folder)
+      const project = matchProjectForRule(rule, projects)
       if (!project) continue
       const synced = syncWorkspaceRulesForProject(null, liveConfig, project, { refresh: true })
       refreshed.push({ workspace: project.title || project.slug, rulesFile: synced?.rulesFile ?? null, ok: Boolean(synced?.ok), error: synced?.error || null })
@@ -2360,6 +2700,65 @@ function refreshRulesAfterImport(liveConfig, roots, target) {
   } catch (error) {
     return [{ workspace: null, rulesFile: null, ok: false, error: error instanceof Error ? error.message : String(error) }]
   }
+}
+
+/**
+ * 记忆目录（根目录或子目录）保存/迁移后，重渲染已有工作区规则文件：
+ * 头部路径改用新目录、generatedAt 更新，条目缓存与目录名保持不变。
+ */
+function refreshExistingWorkspaceRules(config) {
+  const cfg = cfgOf(config)
+  if (cfg.workspaceRules === false) return []
+  const roots = resolveRoots(cfg)
+  const projects = scanProjectDirs(roots)
+  const generatedAt = new Date().toISOString()
+  const refreshed = []
+  for (const rule of scanRuleDirs(roots)) {
+    if (!rule.stateExists) continue
+    const state = readWorkspaceState(rule.stateFile)
+    if (!state || !isObject(state.entries)) continue
+    const entries = Object.values(state.entries).filter((entry) => isObject(entry) && typeof entry.scope === 'string')
+    const project = projects.find((item) => item.slug === rule.folder)
+      || projects.find((item) => rule.workspaceId && item.workspaceId === rule.workspaceId)
+      || null
+    const projectSlug = project ? project.slug : (rule.workspaceSlug || rule.folder)
+    const projectDir = project ? project.dir : path.join(roots.projectsDir, projectSlug)
+    const projectInfo = {
+      kind: rule.workspaceId ? 'workspace' : 'legacy',
+      workspaceId: rule.workspaceId || undefined,
+      slug: projectSlug,
+      title: rule.title,
+      display: rule.title,
+      dir: projectDir,
+      index: path.join(projectDir, 'MEMORY.md'),
+    }
+    const markdown = renderWorkspaceRulesMarkdown(entries, projectInfo, roots, generatedAt)
+    const writeResult = writeWorkspaceRulesMarkdown(rule.rulesFile, markdown)
+    const nextState = {
+      ...state,
+      workspaceId: rule.workspaceId || null,
+      workspaceSlug: rule.workspaceSlug || projectSlug,
+      title: rule.title,
+      rulesFile: rule.rulesFile,
+      generatedAt,
+    }
+    let stateChanged = false
+    try {
+      if (JSON.stringify(state) !== JSON.stringify(nextState)) {
+        atomicWrite(rule.stateFile, `${JSON.stringify(nextState, null, 2)}\n`)
+        stateChanged = true
+      }
+    } catch { /* state is best-effort */ }
+    refreshed.push({
+      folder: rule.folder,
+      workspaceId: rule.workspaceId || null,
+      rulesFile: rule.rulesFile,
+      ok: !writeResult.error,
+      error: writeResult.error || null,
+      changed: Boolean(writeResult.changed) || stateChanged,
+    })
+  }
+  return refreshed
 }
 
 function runMemoryImport(liveConfig, payload = {}) {
@@ -2452,10 +2851,258 @@ function runMemoryImport(liveConfig, payload = {}) {
   }
 }
 
-async function handleMemoryRpc(liveConfig, state, endpoint, payload, signal) {
+const INDEX_LINK_PATTERN = /^-\s+\[([^\]]*)\]\(([^)]+)\)(.*)$/
+
+function indexLinkDescription(rest) {
+  const match = /^\s+[—–-]\s+/.exec(rest)
+  return match ? singleLine(rest.slice(match[0].length)).slice(0, 800) : ''
+}
+
+function insertIndexLine(lines, line) {
+  const headingIndex = lines.findIndex((item) => item.trim() === AUTO_INDEX_SECTION)
+  if (headingIndex === -1) {
+    while (lines.length > 0 && lines[lines.length - 1] === '') lines.pop()
+    lines.push('', AUTO_INDEX_SECTION, line, '')
+    return
+  }
+  let end = lines.length
+  for (let j = headingIndex + 1; j < lines.length; j += 1) {
+    if (/^#{1,6}\s/.test(lines[j])) { end = j; break }
+  }
+  let insertAt = end
+  while (insertAt > headingIndex + 1 && lines[insertAt - 1] === '') insertAt -= 1
+  lines.splice(insertAt, 0, line)
+  if (end === lines.length && lines[lines.length - 1] !== '') lines.push('')
+}
+
+/**
+ * 刷新时按磁盘真实条目对账 MEMORY.md：
+ * - 新增条目补插索引（优先放入自动维护分区）
+ * - 已删除条目移除索引链接
+ * - 文件晚于索引被编辑时，用 frontmatter description 更新链接描述（保留人工维护的链接标题与未改动描述）
+ */
+function reconcileMemoryIndex(indexFile, scope, entries) {
+  const indexExists = fs.existsSync(indexFile)
+  let text
+  if (indexExists) {
+    text = fs.readFileSync(indexFile, 'utf8').replace(/^\uFEFF/, '')
+  } else {
+    text = `# ${scope === 'global' ? 'User Memory Index' : 'Project Memory Index'}\n`
+  }
+  const indexMtime = indexExists ? fs.statSync(indexFile).mtimeMs : 0
+  const lines = text.split(/\r?\n/)
+  const entryByKey = new Map()
+  for (const entry of entries) entryByKey.set(entry.file.toLowerCase(), entry)
+  const added = []
+  const updated = []
+  const removed = []
+  // 1. 已删除条目：移除指向本目录条目文件的链接行（URL、子目录文档等非条目链接保持不动）
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const match = INDEX_LINK_PATTERN.exec(lines[i])
+    if (!match) continue
+    const key = indexEntryKey(match[2])
+    if (!key || entryByKey.has(key)) continue
+    lines.splice(i, 1)
+    if (!removed.includes(key)) removed.push(key)
+  }
+  // 2. 已有条目：文件晚于索引被编辑时同步描述
+  const seen = new Set()
+  for (let i = 0; i < lines.length; i += 1) {
+    const match = INDEX_LINK_PATTERN.exec(lines[i])
+    if (!match) continue
+    const key = indexEntryKey(match[2])
+    if (!key) continue
+    const entry = entryByKey.get(key)
+    if (!entry || seen.has(key)) continue
+    seen.add(key)
+    const desired = singleLine(entry.description).slice(0, 800)
+    const current = indexLinkDescription(match[3])
+    if (desired === current) continue
+    // 索引比文件新：索引中人工维护/插件写入的描述优先，避免刷新覆盖
+    if (indexExists && entry.mtimeMs <= indexMtime) continue
+    const linkPart = lines[i].slice(0, lines[i].length - match[3].length)
+    const next = desired === '' ? linkPart.replace(/\s+$/, '') : `${linkPart} — ${desired}`
+    if (next !== lines[i]) {
+      lines[i] = next
+      updated.push(entry.file)
+    }
+  }
+  // 3. 新增条目：补插索引
+  for (const entry of entries) {
+    const key = entry.file.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    const desired = singleLine(entry.description).slice(0, 800)
+    const title = sanitizeLinkTitle(entry.title || entry.file.replace(/\.md$/i, ''))
+    const line = desired === '' ? `- [${title}](${entry.file})` : `- [${title}](${entry.file}) — ${desired}`
+    insertIndexLine(lines, line)
+    added.push(entry.file)
+  }
+  const changed = added.length > 0 || updated.length > 0 || removed.length > 0
+  if (changed) {
+    let output = lines.join('\n')
+    if (!output.endsWith('\n')) output += '\n'
+    atomicWrite(indexFile, output)
+  }
+  return {
+    indexFile,
+    existed: indexExists,
+    created: !indexExists && changed,
+    changed,
+    added,
+    updated,
+    removed,
+  }
+}
+
+function matchProjectForRule(rule, projects) {
+  const byFolder = projects.find((project) => project.slug === rule.folder)
+  if (byFolder) return byFolder
+  if (rule.workspaceId) {
+    const byId = projects.find((project) => project.workspaceId === rule.workspaceId)
+    if (byId) return byId
+  }
+  if (rule.workspaceSlug) {
+    const bySlug = projects.find((project) => project.slug === rule.workspaceSlug)
+    if (bySlug) return bySlug
+  }
+  if (typeof rule.folder === 'string' && rule.folder.startsWith('cwd-')) {
+    const slug = rule.folder.slice(4)
+    return projects.find((project) => project.slug === slug) || null
+  }
+  return null
+}
+
+function ruleSyncSummary(synced, project, folder) {
+  return {
+    folder,
+    workspaceId: project.workspaceId ?? null,
+    title: project.title || project.slug,
+    project: project.slug,
+    ok: Boolean(synced?.ok),
+    error: synced?.error || null,
+    rulesFile: synced?.rulesFile ?? null,
+    stateFile: synced?.stateFile ?? null,
+    fileChanged: Boolean(synced?.fileChanged),
+    entriesChanged: Boolean(synced?.entriesChanged),
+    added: synced?.added || [],
+    updated: synced?.updated || [],
+    removed: synced?.removed || [],
+    unchanged: synced?.unchanged ?? 0,
+    totalGlobal: synced?.totalGlobal ?? 0,
+    totalProject: synced?.totalProject ?? 0,
+    total: synced?.total ?? 0,
+    generatedAt: synced?.generatedAt ?? null,
+  }
+}
+
+/**
+ * 同步规则时的项目口径：只有带 project.json 工作区 ID 的目录才是工作区项目，
+ * 其余目录是 cwd 回退项目（kind=legacy，规则目录命名 `cwd-<slug>`），
+ * 与运行期 resolveCurrentProject 的判定保持一致。
+ */
+function projectSyncTarget(project) {
+  const meta = readProjectMetadata(project.dir)
+  const hasWorkspaceId = typeof meta?.id === 'string' && meta.id !== ''
+  if (hasWorkspaceId) return project
+  return { ...project, kind: 'legacy', workspaceId: null }
+}
+
+/**
+ * 手动刷新：让插件落盘内容与记忆目录磁盘现状对齐。
+ * - 全局/各项目 MEMORY.md 索引：补齐新增条目、移除已删条目、同步被编辑条目的描述
+ * - 各工作区规则（rules.md + state.json）：按磁盘条目全量重算；已删除项目的孤儿规则目录直接移除
+ */
+function reconcileMemory(config, ctx) {
+  const cfg = cfgOf(config)
+  const roots = resolveRoots(cfg)
+  migrateWorkspaceFolders(roots)
+  reconcileWorkspaceTitlesFromRegistry(roots, ctx)
+  const refreshedAt = new Date().toISOString()
+
+  const globalIndex = reconcileMemoryIndex(
+    path.join(roots.globalDir, 'MEMORY.md'),
+    'global',
+    listEntries(roots.globalDir, 'global'),
+  )
+
+  const projects = scanProjectDirs(roots)
+  const projectIndexes = []
+  for (const project of projects) {
+    const entries = listEntries(project.dir, 'project')
+    const result = reconcileMemoryIndex(path.join(project.dir, 'MEMORY.md'), 'project', entries)
+    projectIndexes.push({ slug: project.slug, title: project.title, ...result })
+  }
+
+  const rules = []
+  const rulesRemoved = []
+  if (cfg.workspaceRules !== false) {
+    const covered = new Set()
+    for (const rule of scanRuleDirs(roots)) {
+      const project = matchProjectForRule(rule, projects)
+      if (!project) {
+        // 只清理插件自己生成的规则目录（同时具备合法的 state.json 与 rules.md）；
+        // 手工目录、草稿目录或无状态文件的目录一律保留，避免误删用户数据。
+        if (!(rule.stateExists && rule.stateValid && rule.rulesExists)) continue
+        try {
+          fs.rmSync(rule.dir, { recursive: true, force: true })
+          rulesRemoved.push({ folder: rule.folder, workspaceId: rule.workspaceId ?? null, title: rule.title, deleted: true, error: null })
+        } catch (error) {
+          rulesRemoved.push({
+            folder: rule.folder,
+            workspaceId: rule.workspaceId ?? null,
+            title: rule.title,
+            deleted: false,
+            error: error instanceof Error ? error.message : String(error),
+          })
+        }
+        continue
+      }
+      const syncProject = projectSyncTarget(project)
+      // 与 syncWorkspaceRulesForProject 内部 workspaceRulesFiles 的目录选择保持一致（legacy 项目沿用已有同名规则目录）
+      const expectedFolder = path.basename(workspaceRulesFiles(syncProject, roots).dir)
+      if (rule.folder !== expectedFolder) {
+        const expectedDir = path.join(roots.workspaceRulesDir, expectedFolder)
+        if (!fs.existsSync(expectedDir)) {
+          try { fs.renameSync(rule.dir, expectedDir) } catch { /* 同步会写入新目录，旧目录随后清理 */ }
+        }
+      }
+      covered.add(project.slug)
+      const synced = syncWorkspaceRulesForProject(null, config, syncProject, { refresh: true })
+      if (rule.folder !== expectedFolder && synced?.ok) {
+        const oldDir = rule.dir
+        const expectedDir = path.join(roots.workspaceRulesDir, expectedFolder)
+        const newRulesReady = fs.existsSync(path.join(expectedDir, WORKSPACE_RULES_MD))
+        if (newRulesReady && fs.existsSync(oldDir) && path.resolve(oldDir).toLowerCase() !== path.resolve(expectedDir).toLowerCase()) {
+          try { fs.rmSync(oldDir, { recursive: true, force: true }) } catch { /* best-effort */ }
+        }
+      }
+      rules.push(ruleSyncSummary(synced, syncProject, expectedFolder))
+    }
+    for (const project of projects) {
+      if (covered.has(project.slug)) continue
+      const indexFile = path.join(project.dir, 'MEMORY.md')
+      if (!fs.existsSync(indexFile) && listEntries(project.dir, 'project').length === 0) continue
+      const syncProject = projectSyncTarget(project)
+      const synced = syncWorkspaceRulesForProject(null, config, syncProject, { refresh: true })
+      rules.push(ruleSyncSummary(synced, syncProject, workspaceRulesFolderName(syncProject)))
+    }
+  }
+
+  return {
+    refreshedAt,
+    roots,
+    globalIndex,
+    projectIndexes,
+    rules,
+    rulesRemoved,
+  }
+}
+
+async function handleMemoryRpc(liveConfig, state, endpoint, payload, signal, ctx) {
   try {
     if (endpoint === 'memory.overview') {
-      return okResult(buildOverview(liveConfig, { settingsFile: state.settingsFile, loadError: state.loadError }))
+      return okResult(buildOverview(liveConfig, { settingsFile: state.settingsFile, loadError: state.loadError }, ctx))
     }
     if (endpoint === 'memory.file') return okResult(readMemoryFile(liveConfig, payload))
     if (endpoint === 'memory.file.save') return okResult(saveMemoryFile(liveConfig, payload))
@@ -2470,7 +3117,11 @@ async function handleMemoryRpc(liveConfig, state, endpoint, payload, signal) {
     if (endpoint === 'memory.import.scan') return okResult(scanImportSource(payload?.dir))
     if (endpoint === 'memory.import.run') {
       const result = runMemoryImport(liveConfig, payload)
-      return okResult({ ...result, overview: buildOverview(liveConfig, { settingsFile: state.settingsFile, loadError: state.loadError }) })
+      return okResult({ ...result, overview: buildOverview(liveConfig, { settingsFile: state.settingsFile, loadError: state.loadError }, ctx) })
+    }
+    if (endpoint === 'memory.refresh') {
+      const result = reconcileMemory(liveConfig, ctx)
+      return okResult({ ...result, overview: buildOverview(liveConfig, { settingsFile: state.settingsFile, loadError: state.loadError }, ctx) })
     }
     return failResult('not-found', `未知接口：${endpoint}`)
   } catch (error) {
@@ -2524,8 +3175,9 @@ export function apply(ctx, config) {
       try {
         disposers.push(installMemoryRpc(ctx, {
           handler: async (endpoint, payload, signal) => {
-            const result = await handleMemoryRpc(liveConfig, state, endpoint, payload, signal)
+            const result = await handleMemoryRpc(liveConfig, state, endpoint, payload, signal, ctx)
             if (endpoint === 'memory.settings.save' && result?.ok && result.value?.saved) watchHub.reconfigure()
+            if (endpoint === 'memory.refresh' && result?.ok) watchHub.reconfigure()
             return result
           },
         }))
@@ -2553,6 +3205,9 @@ export const __test__ = {
   renderWorkspaceRulesMarkdown,
   writeWorkspaceRulesMarkdown,
   syncWorkspaceRulesForProject,
+  refreshExistingWorkspaceRules,
+  applyWorkspaceTitleToRules,
+  reconcileWorkspaceTitle,
   describeWorkspaceRules,
   detectWorkspaceRulesTrigger,
   buildOverview,
@@ -2568,4 +3223,7 @@ export const __test__ = {
   scanImportSource,
   adaptImportContent,
   runMemoryImport,
+  reconcileMemoryIndex,
+  matchProjectForRule,
+  reconcileMemory,
 }

@@ -240,11 +240,11 @@ test('project memories are isolated by DSH workspace, even in the same directory
     description: '只属于甲项目',
     content: '甲项目正文 alpha-project-token。',
   }, execForSession(alphaSession))
-  assert.equal(alpha.project, 'ws-alpha')
+  assert.equal(alpha.project, '项目甲-ws-alpha')
   assert.equal(alpha.projectTitle, '项目甲')
   assert.equal(alpha.workspaceId, 'ws-alpha')
-  assert.ok(fs.existsSync(path.join(root, 'projects', 'ws-alpha', 'alpha-only.md')))
-  const metadata = JSON.parse(fs.readFileSync(path.join(root, 'projects', 'ws-alpha', 'project.json'), 'utf8'))
+  assert.ok(fs.existsSync(path.join(root, 'projects', '项目甲-ws-alpha', 'alpha-only.md')))
+  const metadata = JSON.parse(fs.readFileSync(path.join(root, 'projects', '项目甲-ws-alpha', 'project.json'), 'utf8'))
   assert.deepEqual(
     { id: metadata.id, title: metadata.title, mainDirectory: metadata.mainDirectory },
     { id: 'ws-alpha', title: '项目甲', mainDirectory: 'E:\\DSH' },
@@ -257,8 +257,8 @@ test('project memories are isolated by DSH workspace, even in the same directory
     description: '只属于乙项目',
     content: '乙项目正文 beta-project-token。',
   }, execForSession(betaSession))
-  assert.equal(beta.project, 'ws-beta')
-  assert.ok(fs.existsSync(path.join(root, 'projects', 'ws-beta', 'beta-only.md')))
+  assert.equal(beta.project, '项目乙-ws-beta')
+  assert.ok(fs.existsSync(path.join(root, 'projects', '项目乙-ws-beta', 'beta-only.md')))
 
   const alphaPrompt = section.text({ session: alphaSession })
   const betaPrompt = section.text({ session: betaSession })
@@ -314,8 +314,10 @@ function workspaceFixture(t) {
   const alphaSession = { id: 'session-alpha', header: { cwd: 'E:\\DSH' } }
   const betaSession = { id: 'session-beta', header: { cwd: 'E:\\DSH' } }
   const execForSession = (session) => ({ agent: { session } })
-  const rulesFileFor = (slug) => path.join(root, 'workspace-rules', slug, 'rules.md')
-  const stateFileFor = (slug) => path.join(root, 'workspace-rules', slug, 'state.json')
+  // 工作区目录名 = <项目标题>-<工作区ID>（见 workspaceFolderName）
+  const folderOf = (slug) => ({ 'ws-alpha': '项目甲-ws-alpha', 'ws-beta': '项目乙-ws-beta' }[slug] || slug)
+  const rulesFileFor = (slug) => path.join(root, 'workspace-rules', folderOf(slug), 'rules.md')
+  const stateFileFor = (slug) => path.join(root, 'workspace-rules', folderOf(slug), 'state.json')
   return { root, env, alphaSession, betaSession, execForSession, rulesFileFor, stateFileFor }
 }
 
@@ -362,8 +364,8 @@ test('workspace rules are mandatory per-workspace indexes and update incremental
   assert.ok(fs.existsSync(alphaRulesFile))
   assert.ok(fs.existsSync(betaRulesFile))
   assert.notEqual(alphaRulesFile, betaRulesFile)
-  assert.equal(fs.existsSync(path.join(root, 'projects', 'ws-alpha', 'workspace-rules')), false)
-  assert.equal(fs.existsSync(path.join(root, 'projects', 'ws-beta', 'workspace-rules')), false)
+  assert.equal(fs.existsSync(path.join(root, 'projects', '项目甲-ws-alpha', 'workspace-rules')), false)
+  assert.equal(fs.existsSync(path.join(root, 'projects', '项目乙-ws-beta', 'workspace-rules')), false)
   assert.equal(path.dirname(path.dirname(alphaRulesFile)), path.join(root, 'workspace-rules'))
   assert.equal(path.dirname(path.dirname(betaRulesFile)), path.join(root, 'workspace-rules'))
   const alphaRules = fs.readFileSync(alphaRulesFile, 'utf8')
@@ -461,7 +463,7 @@ test('explicit triggers persist in frontmatter and auto triggers include technic
     triggers: ['MQTT重连', 'a'],
   }, execForSession(alphaSession))
   assert.deepEqual(created.triggers, ['MQTT重连'])
-  const raw = fs.readFileSync(path.join(root, 'projects', 'ws-alpha', 'project-trigger-rule.md'), 'utf8')
+  const raw = fs.readFileSync(path.join(root, 'projects', '项目甲-ws-alpha', 'project-trigger-rule.md'), 'utf8')
   assert.match(raw, /triggers:\n  - "?MQTT重连"?\n/)
   await env.tools.get('memory_workspace_rules').execute({ action: 'sync' }, execForSession(alphaSession))
   const rules = fs.readFileSync(rulesFileFor('ws-alpha'), 'utf8')
@@ -692,8 +694,165 @@ test('host RPC serves overview, memory files, validates settings and migrates di
   const savedJson = JSON.parse(fs.readFileSync(settingsFile, 'utf8'))
   assert.equal(savedJson.root, newRoot)
   assert.equal(savedJson.sidebarPosition, 'bottom')
+  assert.equal(savedJson.globalDir, path.join(newRoot, 'global'))
+  assert.equal(savedJson.projectsDir, path.join(newRoot, 'projects'))
+  assert.equal(savedJson.workspaceRulesDir, path.join(newRoot, 'workspace-rules'))
+  assert.equal(migrateResult.value.settings.globalDir, path.join(newRoot, 'global'))
   assert.equal(liveConfig.root, newRoot)
   assert.equal(migrateResult.value.overview.roots.root, newRoot)
+  // 迁移后已有工作区规则头部应自动指向新目录，状态文件同步新路径与生成时间
+  assert.equal(migrateResult.value.rulesRefreshed.length, 1)
+  assert.equal(migrateResult.value.rulesRefreshed[0].ok, true)
+  assert.equal(migrateResult.value.rulesRefreshWarning, null)
+  const migratedRules = fs.readFileSync(path.join(newRoot, 'workspace-rules', 'p1', 'rules.md'), 'utf8')
+  assert.ok(migratedRules.includes(path.join(newRoot, 'global', 'MEMORY.md')))
+  assert.ok(migratedRules.includes(path.join(newRoot, 'projects', 'p1', 'MEMORY.md')))
+  assert.ok(!migratedRules.includes(oldRoot))
+  const migratedRuleState = JSON.parse(fs.readFileSync(path.join(newRoot, 'workspace-rules', 'p1', 'state.json'), 'utf8'))
+  assert.equal(migratedRuleState.rulesFile, path.join(newRoot, 'workspace-rules', 'p1', 'rules.md'))
+  assert.equal(typeof migratedRuleState.generatedAt, 'string')
+  assert.ok(!Number.isNaN(Date.parse(migratedRuleState.generatedAt)))
+})
+
+test('settings save refreshes existing workspace rules paths when subdirectories change', async (t) => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-memory-subdirs-'))
+  t.after(() => fs.rmSync(temp, { recursive: true, force: true }))
+  const root = path.join(temp, 'memory-root')
+  const settingsFile = path.join(temp, 'settings.json')
+  const projectDir = path.join(root, 'projects', '项目甲-ws-alpha')
+  const rulesDir = path.join(root, 'workspace-rules', '项目甲-ws-alpha')
+  fs.mkdirSync(path.join(root, 'global'), { recursive: true })
+  fs.mkdirSync(projectDir, { recursive: true })
+  fs.mkdirSync(rulesDir, { recursive: true })
+  fs.writeFileSync(path.join(root, 'global', 'MEMORY.md'), '# Global\n', 'utf8')
+  fs.writeFileSync(path.join(projectDir, 'project.json'), JSON.stringify({ id: 'ws-alpha', title: '项目甲', mainDirectory: 'E:\\proj-alpha' }), 'utf8')
+  fs.writeFileSync(path.join(projectDir, 'MEMORY.md'), '# Project\n', 'utf8')
+  const oldGeneratedAt = '2026-01-01T00:00:00.000Z'
+  const ruleState = {
+    version: 2,
+    workspaceId: 'ws-alpha',
+    workspaceSlug: 'ws-alpha',
+    title: '项目甲',
+    mainDirectory: 'E:\\proj-alpha',
+    rulesFile: path.join(rulesDir, 'rules.md'),
+    generatedAt: oldGeneratedAt,
+    entries: {
+      'global:g.md': { scope: 'global', file: 'g.md', title: '全局条目', topic: '全局主题', triggers: ['全局触发词'], signature: '1:10' },
+    },
+  }
+  fs.writeFileSync(path.join(rulesDir, 'state.json'), `${JSON.stringify(ruleState, null, 2)}\n`, 'utf8')
+  fs.writeFileSync(path.join(rulesDir, 'rules.md'), `> 全局记忆索引：${path.join(root, 'global', 'MEMORY.md')}\n`, 'utf8')
+
+  const baseConfig = { root }
+  const liveConfig = { ...baseConfig, settingsFile }
+  const state = { baseConfig, savedSettings: {}, settingsFile, loadError: null }
+  const customGlobal = path.join(root, 'my-global')
+  const customRules = path.join(root, 'my-rules')
+  const saved = await __test__.handleMemoryRpc(liveConfig, state, 'memory.settings.save', {
+    settings: { root, globalDir: customGlobal, projectsDir: path.join(root, 'projects'), workspaceRulesDir: customRules },
+  })
+  // 修改子目录且旧目录有文件时，先返回迁移计划，不保存、不创建新目录、不刷新规则
+  assert.equal(saved.ok, true)
+  assert.equal(saved.value.needsDecision, true)
+  assert.equal(saved.value.saved, false)
+  assert.equal(fs.existsSync(customRules), false)
+  assert.equal(fs.existsSync(rulesDir), true)
+  const beforeRules = fs.readFileSync(path.join(rulesDir, 'rules.md'), 'utf8')
+  assert.ok(beforeRules.includes(path.join(root, 'global', 'MEMORY.md')))
+  assert.equal(JSON.parse(fs.readFileSync(path.join(rulesDir, 'state.json'), 'utf8')).generatedAt, oldGeneratedAt)
+
+  const migrated = await __test__.handleMemoryRpc(liveConfig, state, 'memory.settings.save', {
+    settings: { root, globalDir: customGlobal, projectsDir: path.join(root, 'projects'), workspaceRulesDir: customRules },
+    decision: 'migrate',
+  })
+  assert.equal(migrated.ok, true)
+  assert.equal(migrated.value.saved, true)
+  assert.equal(migrated.value.rulesRefreshed.length, 1)
+  assert.equal(migrated.value.rulesRefreshed[0].folder, '项目甲-ws-alpha')
+  assert.equal(migrated.value.rulesRefreshed[0].ok, true)
+  const rulesFile = path.join(customRules, '项目甲-ws-alpha', 'rules.md')
+  const refreshedRules = fs.readFileSync(rulesFile, 'utf8')
+  assert.ok(refreshedRules.includes(path.join(customGlobal, 'MEMORY.md')))
+  assert.ok(refreshedRules.includes(path.join(root, 'projects', '项目甲-ws-alpha', 'MEMORY.md')))
+  assert.match(refreshedRules, /全局条目/)
+  assert.match(refreshedRules, /全局触发词/)
+  assert.ok(!refreshedRules.includes(path.join(root, 'global', 'MEMORY.md')))
+  const nextState = JSON.parse(fs.readFileSync(path.join(customRules, '项目甲-ws-alpha', 'state.json'), 'utf8'))
+  assert.equal(nextState.rulesFile, rulesFile)
+  assert.equal(migrated.value.rulesRefreshed[0].changed, true)
+  assert.notEqual(nextState.generatedAt, oldGeneratedAt)
+  assert.equal(fs.existsSync(rulesDir), false)
+  assert.equal(nextState.entries['global:g.md'].title, '全局条目')
+})
+
+test('settings save auto-creates default subdirectories and accepts custom subdirectories inside root', async (t) => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-memory-settings-'))
+  t.after(() => fs.rmSync(temp, { recursive: true, force: true }))
+  const root = path.join(temp, 'memory-root')
+  const settingsFile = path.join(temp, 'settings.json')
+  const baseConfig = { root }
+  const liveConfig = { ...baseConfig, settingsFile }
+  const state = { baseConfig, savedSettings: {}, settingsFile, loadError: null }
+
+  // 只给根目录：自动创建 global / projects / workspace-rules 并回写实际路径
+  const created = await __test__.handleMemoryRpc(liveConfig, state, 'memory.settings.save', {
+    settings: { root },
+  })
+  assert.equal(created.ok, true)
+  assert.equal(created.value.saved, true)
+  assert.equal(fs.existsSync(path.join(root, 'global')), true)
+  assert.equal(fs.existsSync(path.join(root, 'projects')), true)
+  assert.equal(fs.existsSync(path.join(root, 'workspace-rules')), true)
+  assert.equal(created.value.settings.root, root)
+  assert.equal(created.value.settings.globalDir, path.join(root, 'global'))
+  assert.equal(created.value.settings.projectsDir, path.join(root, 'projects'))
+  assert.equal(created.value.settings.workspaceRulesDir, path.join(root, 'workspace-rules'))
+  const saved = JSON.parse(fs.readFileSync(settingsFile, 'utf8'))
+  assert.equal(saved.globalDir, path.join(root, 'global'))
+  assert.equal(saved.projectsDir, path.join(root, 'projects'))
+  assert.equal(saved.workspaceRulesDir, path.join(root, 'workspace-rules'))
+
+  // 显式指定根目录内的自定义子目录：优先使用指定路径
+  const customGlobal = path.join(root, 'my-global')
+  const customProjects = path.join(root, 'custom', 'my-projects')
+  const customRules = path.join(root, 'my-rules')
+  const custom = await __test__.handleMemoryRpc(liveConfig, state, 'memory.settings.save', {
+    settings: {
+      root,
+      globalDir: customGlobal,
+      projectsDir: customProjects,
+      workspaceRulesDir: customRules,
+    },
+  })
+  assert.equal(custom.ok, true)
+  assert.equal(custom.value.saved, true)
+  assert.equal(custom.value.settings.globalDir, customGlobal)
+  assert.equal(custom.value.overview.roots.globalDir, customGlobal)
+  assert.equal(custom.value.overview.roots.projectsDir, customProjects)
+  assert.equal(custom.value.overview.roots.workspaceRulesDir, customRules)
+  assert.equal(fs.existsSync(customGlobal), true)
+  assert.equal(fs.existsSync(customProjects), true)
+  assert.equal(fs.existsSync(customRules), true)
+
+  // 根目录之外的子目录必须拒绝
+  const outside = path.join(temp, 'outside-global')
+  const rejectedOutside = await __test__.handleMemoryRpc(liveConfig, state, 'memory.settings.save', {
+    settings: { root, globalDir: outside },
+  })
+  assert.equal(rejectedOutside.ok, false)
+  assert.match(rejectedOutside.error.message, /必须位于记忆根目录内/)
+  assert.equal(fs.existsSync(outside), false)
+
+  // 子目录等于根目录或互相重叠必须拒绝
+  const rejectedRoot = await __test__.handleMemoryRpc(liveConfig, state, 'memory.settings.save', {
+    settings: { root, projectsDir: root },
+  })
+  assert.equal(rejectedRoot.ok, false)
+  const rejectedNested = await __test__.handleMemoryRpc(liveConfig, state, 'memory.settings.save', {
+    settings: { root, globalDir: path.join(root, 'shared'), projectsDir: path.join(root, 'shared', 'nested') },
+  })
+  assert.equal(rejectedNested.ok, false)
+  assert.match(rejectedNested.error.message, /不能相同或互相嵌套/)
 })
 
 test('memory.file.save writes edited markdown, refreshes rules, and rejects unsafe input', async (t) => {
@@ -833,12 +992,17 @@ test('memory.file.delete removes entry files, updates indexes, refreshes rules a
 
 test('memory.watch long-polls version changes from the memory directory and reports changes once', async (t) => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-memory-watch-'))
-  t.after(() => fs.rmSync(temp, { recursive: true, force: true }))
+  let hub
+  // 必须先关闭 fs.watch 再删临时目录：Windows 下 watcher 未关闭时 rmSync 会 ENOTEMPTY，
+  // 而 t.after 按注册顺序执行且前一个 hook 抛错会跳过后续 hook，导致 watcher 泄漏、测试进程不退出。
+  t.after(() => {
+    hub?.dispose?.()
+    fs.rmSync(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+  })
   const root = path.join(temp, 'memory')
   fs.mkdirSync(path.join(root, 'global'), { recursive: true })
   fs.writeFileSync(path.join(root, 'global', 'MEMORY.md'), '# Index\n', 'utf8')
-  const hub = __test__.createMemoryWatchHub({ root }, () => {})
-  t.after(() => hub.dispose())
+  hub = __test__.createMemoryWatchHub({ root }, () => {})
 
   const initial = await hub.wait(undefined, 1000)
   assert.equal(initial.changed, false)
@@ -871,4 +1035,457 @@ test('memory.watch long-polls version changes from the memory directory and repo
   assert.equal(rpcChanged.ok, true)
   assert.equal(rpcChanged.value.changed, true)
   assert.ok(rpcChanged.value.version > rpcInitial.value.version)
+})
+
+test('memory.refresh reconciles indexes and workspace rules with files added, edited and deleted on disk', async (t) => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-memory-refresh-'))
+  t.after(() => fs.rmSync(temp, { recursive: true, force: true }))
+  const root = path.join(temp, 'memory')
+  const globalDir = path.join(root, 'global')
+  const p1Dir = path.join(root, 'projects', 'p1')
+  const legacyDir = path.join(root, 'projects', 'legacy-proj')
+  const p2Dir = path.join(root, 'projects', 'p2')
+  const rulesDir = path.join(root, 'workspace-rules')
+  for (const dir of [globalDir, p1Dir, legacyDir, p2Dir, path.join(rulesDir, 'p1'), path.join(rulesDir, 'cwd-legacy-proj'), path.join(rulesDir, 'cwd-E--DSH')]) {
+    fs.mkdirSync(dir, { recursive: true })
+  }
+  const writeFile = (file, content, mtimeMs) => {
+    fs.writeFileSync(file, content, 'utf8')
+    if (mtimeMs !== undefined) fs.utimesSync(file, new Date(mtimeMs), new Date(mtimeMs))
+  }
+  const base = Date.now() - 60_000
+  const indexTime = base + 10_000
+  const editedTime = base + 20_000
+
+  // 全局：a 描述由索引人工维护（文件更旧，不得覆盖）；b 为磁盘新增（索引缺链接）；ghost 已删除（索引残留悬空链接）；c 在索引之后被编辑
+  writeFile(path.join(globalDir, 'a.md'), '---\nname: a\ntitle: 全局A\ndescription: 旧描述\ntriggers:\n  - 全局刷新词\n---\n内容A\n', base)
+  writeFile(path.join(globalDir, 'b.md'), '---\nname: b\ntitle: 全局B\ndescription: 新增描述\n---\n内容B\n', base)
+  writeFile(path.join(globalDir, 'c.md'), '---\nname: c\ntitle: 全局C\ndescription: 新的描述\ntriggers:\n  - 全局刷新词\n---\n内容C\n', editedTime)
+  writeFile(path.join(globalDir, 'MEMORY.md'), '# User Memory Index\n\n- [人工标题A](a.md) — 人工维护描述\n- [全局C](c.md) — 旧描述\n- [已删除](ghost.md) — 残留\n', indexTime)
+
+  // 项目 p1（workspace）：x 被编辑（描述+触发词变更），y 新增未入索引，gone 已删除但索引/规则残留
+  writeFile(path.join(p1Dir, 'project.json'), JSON.stringify({ id: 'ws-1', title: '工作区1', mainDirectory: 'E:\\Work' }), base)
+  writeFile(path.join(p1Dir, 'x.md'), '---\nname: x\ntitle: 项目X\ndescription: X新描述\ntriggers:\n  - 新触发词\n---\n内容X\n', editedTime)
+  writeFile(path.join(p1Dir, 'y.md'), '---\nname: y\ntitle: 项目Y\ndescription: Y描述\n---\n内容Y\n', base)
+  writeFile(path.join(p1Dir, 'MEMORY.md'), '# Project Memory Index\n- [项目X](x.md) — X旧描述\n- [已删除X](gone.md) — 残留\n', indexTime)
+
+  // 旧版 legacy 项目（无 project.json）：规则目录以 cwd- 前缀命名，应被匹配并刷新而不是删除
+  writeFile(path.join(legacyDir, 'l.md'), '---\nname: l\ntitle: 旧项目L\ndescription: L描述\n---\n内容L\n', base)
+  writeFile(path.join(legacyDir, 'MEMORY.md'), '# Project Memory Index\n- [旧项目L](l.md) — L描述\n', indexTime)
+
+  // p2：磁盘存在项目记忆但没有工作区规则目录，刷新后应补齐
+  writeFile(path.join(p2Dir, 'z.md'), '---\nname: z\ntitle: 项目Z\ndescription: Z描述\n---\n内容Z\n', base)
+  writeFile(path.join(p2Dir, 'MEMORY.md'), '# Project Memory Index\n- [项目Z](z.md) — Z描述\n', indexTime)
+
+  const staleRule = JSON.stringify({ version: 2, workspaceId: 'ws-1', workspaceSlug: 'p1', title: '工作区1', generatedAt: '2020-01-01T00:00:00.000Z', entries: { 'global:ghost.md': { file: 'ghost.md', scope: 'global', title: '已删除', topic: 'x', triggers: [], signature: '1:1' }, 'project:x.md': { file: 'x.md', scope: 'project', title: '项目X', topic: '旧主题', triggers: [], signature: '1:1' } } })
+  writeFile(path.join(rulesDir, 'p1', 'rules.md'), '# Rules\n- 已删除\n', base)
+  writeFile(path.join(rulesDir, 'p1', 'state.json'), staleRule, base)
+  writeFile(path.join(rulesDir, 'cwd-legacy-proj', 'rules.md'), '# Rules\n', base)
+  writeFile(path.join(rulesDir, 'cwd-legacy-proj', 'state.json'), JSON.stringify({ workspaceId: null, entries: {} }), base)
+  // 已删除项目（projects 下无对应目录）的孤儿规则目录
+  writeFile(path.join(rulesDir, 'cwd-E--DSH', 'rules.md'), '# Rules\n- 孤儿词\n', base)
+  writeFile(path.join(rulesDir, 'cwd-E--DSH', 'state.json'), JSON.stringify({ workspaceId: null, title: 'E--DSH', entries: { 'global:a.md': { file: 'a.md', scope: 'global', title: '全局A', topic: 't', triggers: [], signature: '1:1' } } }), base)
+
+  const liveConfig = { root }
+  const state = { baseConfig: { root }, savedSettings: {}, settingsFile: path.join(temp, 'settings.json'), loadError: null }
+
+  const res = await __test__.handleMemoryRpc(liveConfig, state, 'memory.refresh', {})
+  assert.equal(res.ok, true)
+  const value = res.value
+  assert.equal(typeof value.refreshedAt, 'string')
+
+  // 全局索引对账
+  const globalIndex = fs.readFileSync(path.join(globalDir, 'MEMORY.md'), 'utf8')
+  assert.match(globalIndex, /\[人工标题A\]\(a\.md\) — 人工维护描述/)
+  assert.ok(!globalIndex.includes('旧描述'))
+  assert.match(globalIndex, /\[b\]\(b\.md\) — 新增描述/)
+  assert.match(globalIndex, /\[全局C\]\(c\.md\) — 新的描述/)
+  assert.ok(!globalIndex.includes('ghost.md'))
+  assert.deepEqual(value.globalIndex.added, ['b.md'])
+  assert.deepEqual(value.globalIndex.updated, ['c.md'])
+  assert.deepEqual(value.globalIndex.removed, ['ghost.md'])
+  assert.equal(value.globalIndex.changed, true)
+
+  // 项目索引对账
+  const p1Index = fs.readFileSync(path.join(p1Dir, 'MEMORY.md'), 'utf8')
+  assert.match(p1Index, /\[项目X\]\(x\.md\) — X新描述/)
+  assert.ok(!p1Index.includes('X旧描述'))
+  assert.match(p1Index, /\[y\]\(y\.md\) — Y描述/)
+  assert.ok(!p1Index.includes('gone.md'))
+  const p1IndexResult = value.projectIndexes.find((item) => item.slug === 'p1')
+  assert.deepEqual(p1IndexResult.added, ['y.md'])
+  assert.deepEqual(p1IndexResult.updated, ['x.md'])
+  assert.deepEqual(p1IndexResult.removed, ['gone.md'])
+
+  // 工作区规则：p1 条目按磁盘重算，x 更新、y 补充、gone 与幽灵条目移除
+  const p1Rule = value.rules.find((item) => item.folder === 'p1')
+  assert.ok(p1Rule && p1Rule.ok)
+  assert.ok(p1Rule.updated.includes('x.md'))
+  assert.ok(p1Rule.added.includes('y.md'))
+  assert.ok(p1Rule.removed.includes('ghost.md'))
+  const p1RulesMd = fs.readFileSync(path.join(rulesDir, 'p1', 'rules.md'), 'utf8')
+  assert.match(p1RulesMd, /X新描述/)
+  assert.match(p1RulesMd, /Y描述/)
+  assert.ok(!p1RulesMd.includes('已删除'))
+  const p1State = JSON.parse(fs.readFileSync(path.join(rulesDir, 'p1', 'state.json'), 'utf8'))
+  assert.ok(p1State.entries['project:x.md'])
+  assert.ok(p1State.entries['project:y.md'])
+  assert.ok(!p1State.entries['global:ghost.md'])
+  assert.equal(p1State.workspaceId, 'ws-1')
+  assert.equal(p1State.title, '工作区1')
+  assert.notEqual(p1State.generatedAt, '2020-01-01T00:00:00.000Z')
+
+  // 孤儿规则目录被移除；legacy 规则目录保留并刷新；p2 的规则目录被补齐
+  assert.equal(fs.existsSync(path.join(rulesDir, 'cwd-E--DSH')), false)
+  assert.equal(value.rulesRemoved.length, 1)
+  assert.equal(value.rulesRemoved[0].folder, 'cwd-E--DSH')
+  assert.equal(value.rulesRemoved[0].deleted, true)
+  assert.ok(fs.existsSync(path.join(rulesDir, 'cwd-legacy-proj', 'rules.md')))
+  assert.ok(value.rules.some((item) => item.folder === 'cwd-legacy-proj' && item.ok && item.total >= 2))
+  assert.ok(fs.existsSync(path.join(rulesDir, 'cwd-p2', 'rules.md')))
+  assert.ok(value.rules.some((item) => item.folder === 'cwd-p2' && item.ok && item.total >= 2))
+
+  // 返回的 overview 也是刷新后的结果
+  assert.ok(value.overview.global.entries.some((entry) => entry.file === 'b.md'))
+  assert.ok(value.overview.projects.some((project) => project.slug === 'p1' && project.entries.some((entry) => entry.file === 'y.md')))
+  assert.ok(!value.overview.rules.some((rule) => rule.folder === 'cwd-E--DSH'))
+  assert.ok(value.overview.rules.some((rule) => rule.folder === 'p1' && rule.total === p1Rule.total))
+
+  // 再次刷新幂等：没有索引/规则内容变化
+  const again = await __test__.handleMemoryRpc(liveConfig, state, 'memory.refresh', {})
+  assert.equal(again.ok, true)
+  assert.equal(again.value.globalIndex.changed, false)
+  assert.ok(again.value.projectIndexes.every((item) => !item.changed))
+  assert.ok(again.value.rules.every((item) => item.ok && item.fileChanged === false && item.entriesChanged === false))
+  assert.equal(again.value.rulesRemoved.length, 0)
+})
+
+test('renaming a workspace project renames its memory and workspace-rules folders and keeps entries readable', async (t) => {
+  const fx = workspaceFixture(t)
+  const { root, env, alphaSession, execForSession } = fx
+  const write = env.tools.get('memory_write')
+  const read = env.tools.get('memory_read')
+  const rulesTool = env.tools.get('memory_workspace_rules')
+  const registry = env.ctx.get('workspaceRegistry')
+  const alphaWorkspace = registry.list().find((item) => item.id === 'ws-alpha')
+
+  await write.execute({
+    scope: 'project',
+    name: 'rename-me',
+    title: '改名前规则',
+    description: '项目甲条目',
+    content: '正文 alpha-rename-token。',
+  }, execForSession(alphaSession))
+  const synced = await rulesTool.execute({ action: 'sync' }, execForSession(alphaSession))
+  assert.equal(synced.ok, true)
+  assert.ok(fs.existsSync(path.join(root, 'projects', '项目甲-ws-alpha', 'rename-me.md')))
+  assert.ok(fs.existsSync(path.join(root, 'workspace-rules', '项目甲-ws-alpha', 'rules.md')))
+
+  // 模拟用户在 DSH 侧栏重命名项目：注册表标题变化后，下一次解析/组装提示词即改名
+  alphaWorkspace.title = '项目甲改'
+  const prompt = env.section.text({ session: alphaSession })
+  assert.match(prompt, /当前项目记忆索引（项目甲改）/)
+  assert.match(prompt, /rename-me\.md/)
+  assert.ok(!fs.existsSync(path.join(root, 'projects', '项目甲-ws-alpha')))
+  assert.ok(!fs.existsSync(path.join(root, 'workspace-rules', '项目甲-ws-alpha')))
+  assert.ok(fs.existsSync(path.join(root, 'projects', '项目甲改-ws-alpha', 'rename-me.md')))
+  const metadata = JSON.parse(fs.readFileSync(path.join(root, 'projects', '项目甲改-ws-alpha', 'project.json'), 'utf8'))
+  assert.deepEqual({ id: metadata.id, title: metadata.title }, { id: 'ws-alpha', title: '项目甲改' })
+
+  const newRulesDir = path.join(root, 'workspace-rules', '项目甲改-ws-alpha')
+  const rulesMd = fs.readFileSync(path.join(newRulesDir, 'rules.md'), 'utf8')
+  assert.match(rulesMd, /工作区「项目甲改」/)
+  assert.ok(rulesMd.includes(path.join(root, 'projects', '项目甲改-ws-alpha', 'MEMORY.md')))
+  assert.ok(!rulesMd.includes(path.join('projects', '项目甲-ws-alpha')))
+  const state = JSON.parse(fs.readFileSync(path.join(newRulesDir, 'state.json'), 'utf8'))
+  assert.equal(state.title, '项目甲改')
+  assert.equal(state.workspaceSlug, '项目甲改-ws-alpha')
+  assert.equal(state.workspaceId, 'ws-alpha')
+  assert.equal(state.rulesFile, path.join(newRulesDir, 'rules.md'))
+  assert.ok(state.entries['project:rename-me.md'])
+
+  const entry = await read.execute({ name: 'rename-me', scope: 'project' }, execForSession(alphaSession))
+  assert.match(entry.text, /alpha-rename-token/)
+  const syncedAgain = await rulesTool.execute({ action: 'sync' }, execForSession(alphaSession))
+  assert.equal(syncedAgain.ok, true)
+  assert.equal(syncedAgain.rulesFile, path.join(newRulesDir, 'rules.md'))
+
+  // 含非法/空白字符的新标题按清洗规则生成目录名
+  alphaWorkspace.title = '项目 甲/改'
+  env.section.text({ session: alphaSession })
+  assert.ok(fs.existsSync(path.join(root, 'projects', '项目-甲-改-ws-alpha', 'rename-me.md')))
+  assert.ok(fs.existsSync(path.join(root, 'workspace-rules', '项目-甲-改-ws-alpha', 'rules.md')))
+
+  // 设置页概览加载时也按注册表标题补做改名（未打开会话的项目）
+  const betaWorkspace = registry.list().find((item) => item.id === 'ws-beta')
+  await write.execute({
+    scope: 'project', name: 'beta-doc', title: '乙条目', description: '乙项目条目', content: '乙正文。',
+  }, execForSession(fx.betaSession))
+  const betaSynced = await rulesTool.execute({ action: 'sync' }, execForSession(fx.betaSession))
+  assert.equal(betaSynced.ok, true)
+  assert.ok(fs.existsSync(path.join(root, 'workspace-rules', '项目乙-ws-beta', 'rules.md')))
+  betaWorkspace.title = '项目乙改'
+  const liveConfig = { root }
+  const stateFixture = { baseConfig: { root }, savedSettings: {}, settingsFile: path.join(root, 'test-settings.json'), loadError: null }
+  const overview = await __test__.handleMemoryRpc(liveConfig, stateFixture, 'memory.overview', {}, undefined, env.ctx)
+  assert.equal(overview.ok, true)
+  assert.ok(fs.existsSync(path.join(root, 'projects', '项目乙改-ws-beta', 'beta-doc.md')))
+  assert.ok(fs.existsSync(path.join(root, 'workspace-rules', '项目乙改-ws-beta', 'rules.md')))
+  assert.ok(!fs.existsSync(path.join(root, 'projects', '项目乙-ws-beta')))
+  assert.ok(!fs.existsSync(path.join(root, 'workspace-rules', '项目乙-ws-beta')))
+  assert.ok(overview.value.projects.some((project) => project.slug === '项目乙改-ws-beta' && project.title === '项目乙改'))
+  assert.ok(overview.value.rules.some((rule) => rule.folder === '项目乙改-ws-beta' && rule.title === '项目乙改'))
+})
+
+test('frontmatter top-level type, title updates and strict slug names work as documented', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-memory-entry-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const { tools, dispose } = setup(root)
+  t.after(dispose)
+  const write = tools.get('memory_write')
+  const read = tools.get('memory_read')
+  const exec = execFor(root)
+
+  assert.equal(__test__.parseFrontmatter('---\ntype: feedback\ntitle: 顶层类型\n---\n正文').type, 'feedback')
+  assert.equal(__test__.parseFrontmatter('---\ntype: "project"\n---\n正文').type, 'project')
+  fs.mkdirSync(path.join(root, 'global'), { recursive: true })
+  fs.writeFileSync(
+    path.join(root, 'global', 'manual-type.md'),
+    '---\nname: manual-type\ntitle: 手工条目\ntype: feedback\ndescription: 顶层类型条目\n---\n手工正文 manual-token。\n',
+    'utf8',
+  )
+  const overview = await __test__.handleMemoryRpc(
+    { root },
+    { baseConfig: { root }, savedSettings: {}, settingsFile: path.join(root, 'test-settings.json'), loadError: null },
+    'memory.overview',
+    {},
+  )
+  assert.equal(overview.ok, true)
+  const manual = overview.value.global.entries.find((entry) => entry.file === 'manual-type.md')
+  assert.equal(manual?.type, 'feedback')
+
+  await write.execute({
+    scope: 'global',
+    name: 'rename-title',
+    title: '旧标题',
+    description: '保留的描述',
+    type: 'reference',
+    content: '标题更新正文 title-token。',
+    triggers: ['保留触发词'],
+  }, exec)
+  const indexFile = path.join(root, 'global', 'MEMORY.md')
+  assert.match(fs.readFileSync(indexFile, 'utf8'), /\[旧标题\]\(rename-title\.md\) — 保留的描述/)
+  const updated = await write.execute({ scope: 'global', name: 'rename-title', title: '新标题' }, exec)
+  assert.equal(updated.title, '新标题')
+  const indexAfter = fs.readFileSync(indexFile, 'utf8')
+  assert.match(indexAfter, /\[新标题\]\(rename-title\.md\) — 保留的描述/)
+  assert.doesNotMatch(indexAfter, /旧标题/)
+  const raw = fs.readFileSync(path.join(root, 'global', 'rename-title.md'), 'utf8')
+  assert.match(raw, /标题更新正文 title-token。/)
+  assert.match(raw, /保留触发词/)
+  const got = await read.execute({ name: 'rename-title', scope: 'global' }, exec)
+  assert.match(got.content, /标题更新正文 title-token。/)
+  assert.match(got.content, /保留触发词/)
+
+  for (const bad of ['Foo', 'v1.2', 'foo bar', '中文名', 'UPPER_case', 'a'.repeat(121), '._x']) {
+    await assert.rejects(
+      () => write.execute({ scope: 'global', name: bad, title: '非法名', description: '非法名测试', content: '非法名正文。' }, exec),
+      /小写字母\/数字/,
+      `应拒绝名称 ${bad}`,
+    )
+  }
+  for (const good of ['foo_bar-1', 'v1', 'a'.repeat(120)]) {
+    const result = await write.execute({
+      scope: 'global', name: good, title: `合法-${good}`, description: '合法名称', content: '合法名称正文。',
+    }, exec)
+    assert.equal(result.created, true)
+    assert.ok(fs.existsSync(path.join(root, 'global', `${good}.md`)))
+  }
+})
+
+test('disabling workspace rules removes the whole forced workspace-rules prompt block', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-memory-rules-off-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const workspace = { id: 'ws-a', title: '项目A', defaultEnvironmentId: 'env-a' }
+  const workspaceRegistry = {
+    list() { return [workspace] },
+    resolveBySession(id) { return id === 'session-a' ? workspace : undefined },
+    environments: { mainDirectory(envId) { return envId === 'env-a' ? 'E:\\DSH' : undefined } },
+  }
+  const { tools, section, dispose } = setup(root, { workspaceRegistry, config: { workspaceRules: false } })
+  t.after(dispose)
+  const write = tools.get('memory_write')
+  const session = { id: 'session-a', header: { cwd: 'E:\\DSH' } }
+  await write.execute({
+    scope: 'project',
+    name: 'off-rule',
+    title: '关闭规则条目',
+    description: '关闭规则主题',
+    type: 'project',
+    content: '关闭规则正文 off-token。',
+  }, { agent: { session } })
+  const prompt = section.text({ session })
+  assert.match(prompt, /当前项目记忆索引（项目A）/)
+  assert.match(prompt, /off-rule\.md/)
+  assert.doesNotMatch(prompt, /当前工作区规则（强制执行）/)
+  assert.doesNotMatch(prompt, /当前工作区尚未生成工作区规则/)
+  assert.doesNotMatch(prompt, /memory_workspace_rules\(action="sync"\)/)
+})
+
+test('grandchild sessions inherit project memories and workspace rules through the full parentSession chain', async (t) => {
+  const fx = workspaceFixture(t)
+  const { env, alphaSession, rulesFileFor } = fx
+  const write = env.tools.get('memory_write')
+  const read = env.tools.get('memory_read')
+  const rulesTool = env.tools.get('memory_workspace_rules')
+  await write.execute({
+    scope: 'project',
+    name: 'deep-child',
+    title: '多级继承规则',
+    description: '多级继承主题',
+    type: 'project',
+    content: '多级继承正文 deep-token。',
+  }, fx.execForSession(alphaSession))
+  const child = { id: 'session-child', header: { cwd: 'E:\\DSH', parentSession: 'session-alpha' } }
+  const grandchild = { id: 'session-grandchild', header: { cwd: 'E:\\DSH', parentSession: 'session-child' } }
+  const deepGreatGrandchild = { id: 'session-great', header: { cwd: 'E:\\DSH', parentSession: 'session-grandchild' } }
+  const agents = new Map([
+    ['session-alpha', { session: alphaSession }],
+    ['session-child', { session: child }],
+    ['session-grandchild', { session: grandchild }],
+  ])
+  env.ctx.agents = { get(id) { return agents.get(id) } }
+
+  const prompt = env.section.text({ session: deepGreatGrandchild })
+  assert.match(prompt, /当前项目记忆索引（项目甲）/)
+  assert.match(prompt, /deep-child\.md/)
+  assert.doesNotMatch(prompt, /项目乙/)
+  const got = await read.execute({ name: 'deep-child', scope: 'project' }, { agent: { session: grandchild } })
+  assert.match(got.content, /deep-token/)
+  const synced = await rulesTool.execute({ action: 'sync' }, { agent: { session: child } })
+  assert.equal(synced.ok, true)
+  assert.equal(synced.rulesFile, rulesFileFor('ws-alpha'))
+  assert.ok(fs.existsSync(rulesFileFor('ws-alpha')))
+  assert.match(fs.readFileSync(rulesFileFor('ws-alpha'), 'utf8'), /deep-child\.md/)
+})
+
+test('settings validation rejects directories outside root, equal or nested subdirectories, and conflicting migration targets', async (t) => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-memory-settings-guard-'))
+  t.after(() => fs.rmSync(temp, { recursive: true, force: true }))
+  const root = path.join(temp, 'memory')
+  const settingsFile = path.join(temp, 'settings.json')
+  fs.mkdirSync(path.join(root, 'global'), { recursive: true })
+  fs.writeFileSync(path.join(root, 'global', 'a.md'), '---\nname: a\ntitle: A\n---\n正文A\n', 'utf8')
+  const baseConfig = { root }
+  const liveConfig = { ...baseConfig, settingsFile }
+  const state = { baseConfig, savedSettings: {}, settingsFile, loadError: null }
+  const overview = await __test__.handleMemoryRpc(liveConfig, state, 'memory.overview', {})
+  assert.equal(overview.ok, true)
+  const base = { ...overview.value.settings, globalDir: '', projectsDir: '', workspaceRulesDir: '' }
+  const save = (patch, extra = {}) => __test__.handleMemoryRpc(
+    liveConfig, state, 'memory.settings.save', { settings: { ...base, ...patch }, ...extra },
+  )
+
+  const outsideDir = path.join(temp, 'elsewhere')
+  const outside = await save({ globalDir: outsideDir })
+  assert.equal(outside.ok, false)
+  assert.match(outside.error.message, /必须位于记忆根目录内/)
+  assert.equal(fs.existsSync(outsideDir), false)
+  assert.equal(fs.existsSync(settingsFile), false)
+
+  const sameDir = path.join(root, 'same')
+  const equalDirs = await save({ globalDir: sameDir, projectsDir: sameDir })
+  assert.equal(equalDirs.ok, false)
+  assert.match(equalDirs.error.message, /不能相同或互相嵌套/)
+
+  const nestedDirs = await save({ globalDir: path.join(root, 'a'), workspaceRulesDir: path.join(root, 'a', 'b') })
+  assert.equal(nestedDirs.ok, false)
+  assert.match(nestedDirs.error.message, /不能相同或互相嵌套/)
+
+  const rootItself = await save({ globalDir: root })
+  assert.equal(rootItself.ok, false)
+  assert.match(rootItself.error.message, /必须位于记忆根目录内/)
+  assert.equal(fs.existsSync(path.join(root, 'same')), false)
+  assert.equal(fs.existsSync(path.join(root, 'a')), false)
+
+  // 目标目录存在同名但内容不同的文件时，拒绝自动迁移且不覆盖目标内容
+  const newRoot = path.join(temp, 'new-memory')
+  fs.mkdirSync(path.join(newRoot, 'global'), { recursive: true })
+  fs.writeFileSync(path.join(newRoot, 'global', 'a.md'), '---\nname: a\ntitle: A\n---\n不同的正文\n', 'utf8')
+  const planResult = await save({ root: newRoot }, { decision: undefined })
+  assert.equal(planResult.ok, true)
+  assert.equal(planResult.value.needsDecision, true)
+  assert.equal(planResult.value.plan.canMigrate, false)
+  const conflict = await save({ root: newRoot }, { decision: 'migrate' })
+  assert.equal(conflict.ok, false)
+  assert.match(conflict.error.message, /冲突/)
+  assert.equal(fs.readFileSync(path.join(newRoot, 'global', 'a.md'), 'utf8'), '---\nname: a\ntitle: A\n---\n不同的正文\n')
+  assert.equal(fs.existsSync(settingsFile), false)
+})
+
+test('saving rule-related settings recalculates existing workspace rules immediately', async (t) => {
+  const fx = workspaceFixture(t)
+  const { root, env, alphaSession, execForSession, rulesFileFor, stateFileFor } = fx
+  const write = env.tools.get('memory_write')
+  const rulesTool = env.tools.get('memory_workspace_rules')
+  await write.execute({
+    scope: 'project',
+    name: 'cap-rule',
+    title: '触发词上限规则',
+    description: '触发词上限主题',
+    type: 'feedback',
+    content: '规则正文 cap-token。',
+    triggers: ['触发词一', '触发词二', '触发词三', '触发词四', '触发词五'],
+  }, execForSession(alphaSession))
+  const synced = await rulesTool.execute({ action: 'sync' }, execForSession(alphaSession))
+  assert.equal(synced.ok, true)
+  const rulesBefore = fs.readFileSync(rulesFileFor('ws-alpha'), 'utf8')
+  for (const word of ['触发词一', '触发词二', '触发词三', '触发词四', '触发词五']) {
+    assert.ok(rulesBefore.includes(word), `同步后规则应包含 ${word}`)
+  }
+
+  const liveConfig = { root }
+  const state = {
+    baseConfig: { root },
+    savedSettings: {},
+    settingsFile: path.join(root, 'test-settings.json'),
+    loadError: null,
+  }
+  const overview = await __test__.handleMemoryRpc(liveConfig, state, 'memory.overview', {}, undefined, env.ctx)
+  assert.equal(overview.ok, true)
+  const saved = await __test__.handleMemoryRpc(liveConfig, state, 'memory.settings.save', {
+    settings: { ...overview.value.settings, workspaceRulesMaxTriggers: 1 },
+  }, undefined, env.ctx)
+  assert.equal(saved.ok, true)
+  assert.equal(saved.value.saved, true)
+  const alphaRule = saved.value.rulesRefreshed.find((item) => item.folder === '项目甲-ws-alpha')
+  assert.ok(alphaRule, '保存设置后应返回项目甲规则的重算结果')
+  assert.equal(alphaRule.ok, true)
+  assert.equal(alphaRule.changed, true)
+  const rulesAfter = fs.readFileSync(rulesFileFor('ws-alpha'), 'utf8')
+  assert.ok(rulesAfter.includes('触发词一'))
+  for (const word of ['触发词二', '触发词三', '触发词四', '触发词五']) {
+    assert.ok(!rulesAfter.includes(word), `上限降为 1 后规则不应再包含 ${word}`)
+  }
+  const stateAfter = JSON.parse(fs.readFileSync(stateFileFor('ws-alpha'), 'utf8'))
+  assert.equal(stateAfter.maxTriggers, 1)
+  assert.equal(stateAfter.entries['project:cap-rule.md'].triggers.length, 1)
+
+  // 关闭工作区规则后保存同样走重算流程：规则功能停用，不重算任何规则
+  const disabled = await __test__.handleMemoryRpc(liveConfig, state, 'memory.settings.save', {
+    settings: { ...saved.value.settings, workspaceRules: false },
+  }, undefined, env.ctx)
+  assert.equal(disabled.ok, true)
+  assert.equal(disabled.value.saved, true)
+  assert.equal(disabled.value.rulesRefreshed.length, 0)
+  // 重新开启后立即按当前记忆条目与上限重建规则
+  const enabled = await __test__.handleMemoryRpc(liveConfig, state, 'memory.settings.save', {
+    settings: { ...disabled.value.settings, workspaceRules: true },
+  }, undefined, env.ctx)
+  assert.equal(enabled.ok, true)
+  assert.equal(enabled.value.saved, true)
+  assert.ok(enabled.value.rulesRefreshed.some((item) => item.folder === '项目甲-ws-alpha' && item.ok === true))
+  const rulesEnabled = fs.readFileSync(rulesFileFor('ws-alpha'), 'utf8')
+  assert.ok(rulesEnabled.includes('触发词一'))
+  assert.ok(!rulesEnabled.includes('触发词二'))
 })

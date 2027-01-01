@@ -8,6 +8,16 @@ const ENDPOINT_SEGMENT_PATTERN = /^[A-Za-z0-9_$.-]+$/
 const INVALID_REQUEST_RPC_ID = 'invalid-request'
 const LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '::1'])
 
+function hostnameOf(hostHeader) {
+  const value = String(hostHeader ?? '').trim().toLowerCase()
+  if (value.startsWith('[')) {
+    const end = value.indexOf(']')
+    return end === -1 ? '' : value.slice(1, end)
+  }
+  const colon = value.lastIndexOf(':')
+  return colon === -1 ? value : value.slice(0, colon)
+}
+
 function endpointFromPath(pathname) {
   if (!pathname.startsWith(`${RPC_CHANNEL}/`)) return undefined
   const endpoint = pathname.slice(RPC_CHANNEL.length + 1)
@@ -22,12 +32,12 @@ function serverResponseJson(rpcId, result) {
 function isTrustedLoopbackRequest(req) {
   const host = req.headers?.host
   if (!host) return false
-  const hostName = host.split(':')[0]
+  const hostName = hostnameOf(host)
   if (!LOOPBACK_HOSTNAMES.has(hostName)) return false
   if (req.headers['sec-fetch-site'] === 'cross-site') return false
   const origin = req.headers.origin
   if (origin === undefined) return true
-  try { return new URL(origin).host === host } catch { return false }
+  try { return new URL(origin).host.toLowerCase() === String(host).trim().toLowerCase() } catch { return false }
 }
 
 function fetchHandler(handler, log) {
@@ -148,7 +158,17 @@ function mountWebRoute(ctx, { handler, log }) {
         res.end(rejection === 401 ? 'unauthorized' : 'forbidden')
         return
       }
-      await httpBridge(req, res, fetchFn, RPC_BODY_MAX)
+      try {
+        await httpBridge(req, res, fetchFn, RPC_BODY_MAX)
+      } catch (err) {
+        log?.error?.('dsh-memory-files: http bridge failed: %s', err?.message ?? err)
+        if (!res.headersSent) {
+          res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' })
+          res.end(JSON.stringify({ ok: false, error: { code: 'internal', message: 'bridge failed' } }))
+        } else if (!res.writableEnded) {
+          res.end()
+        }
+      }
     },
   }
   const registered = webServer.register(route)

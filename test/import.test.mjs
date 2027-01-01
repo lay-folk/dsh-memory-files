@@ -102,14 +102,15 @@ test('creates a project memory, refreshes workspace rules, and supports copy mod
     target: { scope: 'project', slug: 'E--Qoder-Ray', create: true, title: 'Ray 工作区', mainDirectory: 'E:\\Qoder\\Ray' },
   })
   assert.equal(result.counts.created, 1)
-  const projDir = path.join(dshRoot, 'projects', 'E--Qoder-Ray')
+  // 新项目目录名带项目标题：<标题>-<工作区ID>
+  const projDir = path.join(dshRoot, 'projects', 'Ray-工作区-E--Qoder-Ray')
   const meta = JSON.parse(fs.readFileSync(path.join(projDir, 'project.json'), 'utf8'))
   assert.equal(meta.id, 'E--Qoder-Ray')
   assert.equal(meta.title, 'Ray 工作区')
   assert.equal(meta.mainDirectory, 'E:\\Qoder\\Ray')
   const noteDst = fs.readFileSync(path.join(projDir, 'project-note.md'), 'utf8')
   assert.ok(noteDst.includes(projDir), '应改写为 DSH 项目目录')
-  const rulesFile = path.join(dshRoot, 'workspace-rules', 'E--Qoder-Ray', 'rules.md')
+  const rulesFile = path.join(dshRoot, 'workspace-rules', 'Ray-工作区-E--Qoder-Ray', 'rules.md')
   assert.ok(fs.existsSync(rulesFile), '应生成工作区规则文件')
   assert.match(fs.readFileSync(rulesFile, 'utf8'), /project-note/)
   assert.equal(result.rulesSynced[0].ok, true)

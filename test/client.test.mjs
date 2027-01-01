@@ -296,6 +296,7 @@ function makeOverview(overrides = {}) {
     root: '',
     globalDir: '',
     projectsDir: '',
+    workspaceRulesDir: '',
     inject: true,
     workspaceRules: true,
     autoSync: false,
@@ -310,6 +311,7 @@ function makeOverview(overrides = {}) {
       root: '',
       globalDir: '',
       projectsDir: '',
+      workspaceRulesDir: '',
       inject: true,
       workspaceRules: true,
       autoSync: false,
@@ -597,13 +599,12 @@ test('settings form saves with keep decision and moves sidebar entry top to bott
   assert.match(textOf(t), /注入与自动同步/)
   assert.match(textOf(t), /侧边栏入口/)
   assert.ok(findInput(t, 'dmf-setting-root'), 'root input should exist')
-  assert.equal(findInput(t, 'dmf-setting-globalDir'), null, 'globalDir is derived from root and no longer editable')
-  assert.equal(findInput(t, 'dmf-setting-projectsDir'), null, 'projectsDir is derived from root and no longer editable')
-  const readonlyPaths = findAll(t, (n) => n.type === 'code' && String(n.props.className || '').includes('dmf-path-readonly'))
-  assert.equal(readonlyPaths.length, 3, 'derived global/projects/workspace-rules paths should be shown read-only')
-  assert.ok(readonlyPaths.some((node) => textOf(node).includes('E:\\DSH\\memory\\global')))
-  assert.ok(readonlyPaths.some((node) => textOf(node).includes('E:\\DSH\\memory\\projects')))
-  assert.ok(readonlyPaths.some((node) => textOf(node).includes('E:\\DSH\\memory\\workspace-rules')))
+  assert.ok(findInput(t, 'dmf-setting-globalDir'), 'globalDir input should exist and be editable')
+  assert.ok(findInput(t, 'dmf-setting-projectsDir'), 'projectsDir input should exist and be editable')
+  assert.ok(findInput(t, 'dmf-setting-workspaceRulesDir'), 'workspaceRulesDir input should exist and be editable')
+  assert.match(textOf(t), /E:\\DSH\\memory\\global/)
+  assert.match(textOf(t), /E:\\DSH\\memory\\projects/)
+  assert.match(textOf(t), /E:\\DSH\\memory\\workspace-rules/)
   assert.match(textOf(t), /上面（全局面板区）/)
   assert.match(textOf(t), /下面（侧边栏底部）/)
 
@@ -613,6 +614,9 @@ test('settings form saves with keep decision and moves sidebar entry top to bott
   rootInput.props.onChange({ target: { value: 'D:\\new-memory' } })
   await settle(harness.react)
   t = harness.react.lastTree
+  assert.equal(findInput(t, 'dmf-setting-globalDir').props.value, 'D:\\new-memory\\global')
+  assert.equal(findInput(t, 'dmf-setting-projectsDir').props.value, 'D:\\new-memory\\projects')
+  assert.equal(findInput(t, 'dmf-setting-workspaceRulesDir').props.value, 'D:\\new-memory\\workspace-rules')
   const bottomBtn = findButton(t, '下面（侧边栏底部）')
   assert.ok(bottomBtn)
   bottomBtn.props.onClick()
@@ -626,6 +630,9 @@ test('settings form saves with keep decision and moves sidebar entry top to bott
   await settle(harness.react)
   assert.equal(saveCalls.length, 1)
   assert.equal(saveCalls[0].settings.root, 'D:\\new-memory')
+  assert.equal(saveCalls[0].settings.globalDir, 'D:\\new-memory\\global')
+  assert.equal(saveCalls[0].settings.projectsDir, 'D:\\new-memory\\projects')
+  assert.equal(saveCalls[0].settings.workspaceRulesDir, 'D:\\new-memory\\workspace-rules')
   assert.equal(saveCalls[0].settings.sidebarPosition, 'bottom')
   assert.equal(typeof saveCalls[0].settings.maxIndexChars, 'number')
   assert.equal(saveCalls[0].decision, undefined)
@@ -783,7 +790,7 @@ test('settings directory fields pick local folders through uiWorkspace.pickDirec
 
   let t = harness.react.lastTree
   let pickButtons = findAll(t, (n) => n.type === 'button' && textOf(n).includes('选择文件夹'))
-  assert.equal(pickButtons.length, 1, 'only the single memory root input needs a picker button')
+  assert.equal(pickButtons.length, 4, 'root and the three memory subdirectory inputs each need a picker button')
 
   // pick root directory
   pickButtons[0].props.onClick()
@@ -807,6 +814,67 @@ test('settings directory fields pick local folders through uiWorkspace.pickDirec
   await settle(harness.react)
   t = harness.react.lastTree
   assert.match(textOf(t), /选择文件夹失败：对话框不可用/)
+
+  // pick a custom global directory and verify it is written into its own field
+  nextPick = 'E:\\Picked\\memory\\custom-global'
+  failNext = false
+  pickButtons = findAll(t, (n) => n.type === 'button' && textOf(n).includes('选择文件夹'))
+  pickButtons[1].props.onClick()
+  await settle(harness.react)
+  t = harness.react.lastTree
+  assert.equal(findInput(t, 'dmf-setting-globalDir').props.value, 'E:\\Picked\\memory\\custom-global')
+})
+
+test('settings directory fields prefer the desktop __DSH_DIRECTORY_PICKER__ bridge over uiWorkspace', async () => {
+  const desktopPicks = []
+  let nextDesktopPick = 'D:\\Desktop\\picked-memory'
+  let workspaceCalls = 0
+  const previous = globalThis.__DSH_DIRECTORY_PICKER__
+  globalThis.__DSH_DIRECTORY_PICKER__ = {
+    pick() {
+      desktopPicks.push(nextDesktopPick)
+      return Promise.resolve(nextDesktopPick)
+    },
+  }
+  try {
+    const harness = createHarness({
+      declaredSlots: ['main', 'settings.section', 'settings.section.icon', 'sidebar.panellist', 'sidebar.footer.action'],
+      uiWorkspace: {
+        pickDirectory() {
+          workspaceCalls += 1
+          return Promise.resolve('E:\\ShouldNotBeUsed')
+        },
+      },
+      handlers: {
+        'memory.overview': () => makeOverview(),
+        'memory.file': (payload) => ({ path: 'p', size: 1, mtimeMs: 1700000000000, content: '' }),
+      },
+    })
+    harness.moduleExports.apply(harness.ctx)
+    await settle(harness.react)
+    const Section = harness.entries('settings.section')[0].component
+    renderApp(harness, Section, {})
+    await settle(harness.react)
+
+    let t = harness.react.lastTree
+    const pickButtons = findAll(t, (n) => n.type === 'button' && textOf(n).includes('选择文件夹'))
+    assert.equal(pickButtons.length, 4)
+    pickButtons[0].props.onClick()
+    await settle(harness.react)
+    t = harness.react.lastTree
+    assert.equal(desktopPicks.length, 1)
+    assert.equal(workspaceCalls, 0, 'desktop bridge must take priority so it works even without the uiWorkspace service')
+    assert.equal(findInput(t, 'dmf-setting-root').props.value, 'D:\\Desktop\\picked-memory')
+
+    nextDesktopPick = null
+    findAll(t, (n) => n.type === 'button' && textOf(n).includes('选择文件夹'))[0].props.onClick()
+    await settle(harness.react)
+    t = harness.react.lastTree
+    assert.equal(findInput(t, 'dmf-setting-root').props.value, 'D:\\Desktop\\picked-memory')
+  } finally {
+    if (previous === undefined) delete globalThis.__DSH_DIRECTORY_PICKER__
+    else globalThis.__DSH_DIRECTORY_PICKER__ = previous
+  }
 })
 
 test('deferred slot injection does not leave a stale top entry after switching to bottom', async () => {
@@ -1059,4 +1127,133 @@ test('memory panel deletes entry files only after confirmation and falls back to
   assert.deepEqual(fileRequests[fileRequests.length - 1], { kind: 'global-index' })
   assert.ok(!textOf(harness.react.lastTree).includes('全局A'), 'deleted entry disappears from the list')
   assert.equal(findAll(harness.react.lastTree, (n) => n.props && n.props.role === 'dialog').length, 0)
+})
+
+test('refresh button calls memory.refresh first and renders the reconciled overview', async () => {
+  const slots = ['main', 'settings.section', 'settings.section.icon', 'sidebar.panellist', 'sidebar.footer.action']
+  let overview = makeOverview()
+  let overviewCalls = 0
+  const refreshCalls = []
+  const fileRequests = []
+  let refreshed = null
+  let refreshCount = 0
+  const harness = createHarness({
+    declaredSlots: slots,
+    handlers: {
+      'memory.overview': () => { overviewCalls += 1; return overview },
+      'memory.refresh': (payload) => {
+        refreshCalls.push(payload)
+        refreshCount += 1
+        const nextOverrides = {
+          global: {
+            dir: 'E:\\DSH\\memory\\global',
+            indexFile: 'E:\\DSH\\memory\\global\\MEMORY.md',
+            indexExists: true,
+            entries: [
+              { file: 'b.md', name: 'b', title: '全局B', description: 'descB' },
+              { file: 'c.md', name: 'c', title: '全局C新增', description: 'descC' },
+            ],
+          },
+        }
+        if (refreshCount >= 2) {
+          nextOverrides.rules = [
+            { folder: 'cf804d57', workspaceId: 'cf804d57', title: '工作区规则二', mainDirectory: 'E:\\work\\p2', total: 1, totalGlobal: 1, totalProject: 0 },
+          ]
+        }
+        refreshed = makeOverview(nextOverrides)
+        overview = refreshed
+        return { refreshedAt: '2027-01-01T00:00:00.000Z', globalIndex: { added: ['c.md'], removed: ['a.md'], updated: [] }, rules: [{ folder: 'cf804d57', added: ['b.md'], removed: ['a.md'], updated: [] }], overview }
+      },
+      'memory.file': (payload) => {
+        fileRequests.push(payload)
+        return { path: 'E:\\DSH\\memory\\' + (payload.file || 'MEMORY.md'), size: 10, mtimeMs: 1700000000000, content: '# ' + (payload.file || payload.kind) }
+      },
+    },
+  })
+  harness.moduleExports.apply(harness.ctx)
+  const Panel = harness.entries('main')[0].component
+  renderApp(harness, Panel)
+  await settle(harness.react)
+
+  // 展开全局记忆并选中 a.md（刷新后该文件被删除）
+  let head = findAll(harness.react.lastTree, (n) => n.type === 'button' && String(n.props.className || '').includes('dmf-group-head') && textOf(n).includes('全局记忆'))[0]
+  head.props.onClick()
+  await settle(harness.react)
+  let entryBtn = findAll(harness.react.lastTree, (n) => n.type === 'button' && textOf(n).includes('全局A'))[0]
+  entryBtn.props.onClick()
+  await settle(harness.react)
+  assert.deepEqual(fileRequests[fileRequests.length - 1], { kind: 'global-entry', file: 'a.md' })
+
+  // 第一次刷新：全局目录新增 c.md、删除 a.md；选中项回退到全局索引
+  const overviewBeforeRefresh = overviewCalls
+  const refreshBtn = findButton(harness.react.lastTree, '刷新')
+  assert.ok(refreshBtn, 'refresh button should exist')
+  refreshBtn.props.onClick()
+  await settle(harness.react)
+
+  assert.deepEqual(refreshCalls, [{}], 'refresh must ask the host to reconcile memory files first')
+  assert.equal(overviewCalls, overviewBeforeRefresh, 'reconciled overview comes from memory.refresh without a separate memory.overview call')
+  const treeText = textOf(harness.react.lastTree)
+  assert.ok(!treeText.includes('全局A'), 'deleted memory file disappears after refresh')
+  assert.ok(treeText.includes('全局C新增'), 'new memory file appears after refresh')
+  assert.deepEqual(fileRequests[fileRequests.length - 1], { kind: 'global-index' }, 'selection falls back to the global index when its file was removed')
+
+  // 选中工作区规则一的 rules.md
+  let rulesHead = findAll(harness.react.lastTree, (n) => n.type === 'button' && String(n.props.className || '').includes('dmf-group-head') && textOf(n).includes('工作区规则'))[0]
+  rulesHead.props.onClick()
+  await settle(harness.react)
+  let ruleToggle = findAll(harness.react.lastTree, (n) => n.type === 'button' && String(n.props.className || '').includes('dmf-node-toggle') && textOf(n).includes('工作区规则一'))[0]
+  assert.ok(ruleToggle, 'workspace rule row should exist')
+  ruleToggle.props.onClick()
+  await settle(harness.react)
+  let ruleFile = findAll(harness.react.lastTree, (n) => n.type === 'button' && String(n.props.className || '').includes('dmf-file-row') && textOf(n).includes('rules.md'))[0]
+  ruleFile.props.onClick()
+  await settle(harness.react)
+  assert.deepEqual(fileRequests[fileRequests.length - 1], { kind: 'rules-file', folder: 'p1', file: 'rules.md' })
+
+  // 第二次刷新：该规则目录被移除，选中项回退到仍存在的规则
+  const overviewBeforeSecond = overviewCalls
+  findButton(harness.react.lastTree, '刷新').props.onClick()
+  await settle(harness.react)
+  assert.equal(refreshCalls.length, 2)
+  assert.equal(overviewCalls, overviewBeforeSecond, 'second refresh also reloads overview from memory.refresh')
+  // 被删除的工作区规则目录从列表消失，选中项回退到仍存在的规则
+  const refreshedText = textOf(harness.react.lastTree)
+  assert.ok(!refreshedText.includes('工作区规则一'), 'removed workspace rule disappears after refresh')
+  assert.ok(refreshedText.includes('工作区规则二'), 'remaining workspace rule stays listed')
+  assert.deepEqual(fileRequests[fileRequests.length - 1], { kind: 'rules-file', folder: 'cf804d57', file: 'rules.md' }, 'selection falls back to an existing rule when the selected rule was removed')
+})
+
+test('refresh button falls back to memory.overview on a host without memory.refresh', async () => {
+  const slots = ['main', 'settings.section', 'settings.section.icon', 'sidebar.panellist', 'sidebar.footer.action']
+  let overviewCalls = 0
+  const harness = createHarness({
+    declaredSlots: slots,
+    handlers: {
+      'memory.overview': () => makeOverview(),
+      'memory.file': (payload) => ({ path: 'p', size: 1, mtimeMs: 1700000000000, content: '# ' + (payload.file || payload.kind) }),
+    },
+  })
+  const rpc = harness.ctx.connection.rpc
+  const originalCall = rpc.call.bind(rpc)
+  rpc.call = (channel, endpoint, payload) => {
+    if (endpoint !== 'memory.refresh') return originalCall(channel, endpoint, payload)
+    // 模拟旧版宿主：接口不存在（not-found）
+    rpcCallsForFallback.push(endpoint)
+    harness.rpcCalls.push({ channel, endpoint, payload })
+    return Promise.resolve({ ok: false, error: { code: 'not-found', message: '未知接口：memory.refresh' } })
+  }
+  const rpcCallsForFallback = []
+  harness.moduleExports.apply(harness.ctx)
+  const Panel = harness.entries('main')[0].component
+  renderApp(harness, Panel)
+  await settle(harness.react)
+  const before = harness.rpcCalls.filter((c) => c.endpoint === 'memory.overview').length
+  findButton(harness.react.lastTree, '刷新').props.onClick()
+  await settle(harness.react)
+  assert.deepEqual(rpcCallsForFallback, ['memory.refresh'])
+  const after = harness.rpcCalls.filter((c) => c.endpoint === 'memory.overview').length
+  assert.ok(after > before, 'legacy host falls back to memory.overview')
+  assert.equal(findButton(harness.react.lastTree, '刷新') === null, false, 'refresh button returns to idle after fallback')
+  assert.ok(!textOf(harness.react.lastTree).includes('刷新失败'), 'not-found fallback must not surface an error banner')
 })

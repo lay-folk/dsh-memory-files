@@ -8,6 +8,9 @@ export const SETTINGS_FILE_NAME = 'dsh-memory-files.settings.json'
 export const SETTINGS_DEFAULTS = Object.freeze({
   inject: true,
   root: '',
+  globalDir: '',
+  projectsDir: '',
+  workspaceRulesDir: '',
   autoSync: false,
   sidebarPosition: 'top',
   workspaceRules: true,
@@ -17,12 +20,17 @@ export const SETTINGS_DEFAULTS = Object.freeze({
 })
 
 export const MANAGED_SETTINGS_KEYS = Object.freeze([
-  'inject', 'root', 'autoSync', 'sidebarPosition',
+  'inject', 'root', 'globalDir', 'projectsDir', 'workspaceRulesDir', 'autoSync', 'sidebarPosition',
   'workspaceRules', 'workspaceRulesMaxTriggers', 'workspaceRulesMaxChars', 'maxIndexChars',
 ])
 
 const BOOLEAN_KEYS = ['inject', 'autoSync', 'workspaceRules']
-const PATH_KEYS = ['root']
+const PATH_KEYS = ['root', 'globalDir', 'projectsDir', 'workspaceRulesDir']
+const SUBDIR_KEYS = [
+  { key: 'globalDir', name: 'global', label: '全局记忆目录' },
+  { key: 'projectsDir', name: 'projects', label: '项目记忆目录' },
+  { key: 'workspaceRulesDir', name: 'workspace-rules', label: '工作区规则目录' },
+]
 const INTEGER_LIMITS = {
   workspaceRulesMaxTriggers: [1, 20],
   workspaceRulesMaxChars: [1000, 200000],
@@ -52,31 +60,56 @@ export function settingsFilePath(config) {
   return path.join(profileDir(), SETTINGS_FILE_NAME)
 }
 
-export function resolveRoots(config) {
-  const cfg = isObject(config) ? config : {}
-  const base = process.env.DSH_HOME
+export function defaultMemoryBaseDir() {
+  return process.env.DSH_HOME
     ? path.join(process.env.DSH_HOME, 'memory')
     : path.join(os.homedir(), '.dsh', 'memory')
+}
+
+export function resolveRoots(config) {
+  const cfg = isObject(config) ? config : {}
   const root = typeof cfg.root === 'string' && cfg.root.trim() !== ''
     ? path.resolve(cfg.root.trim())
-    : base
-  // 全局记忆 / 项目记忆 / 工作区规则固定保存在根目录的独立子目录中，
-  // 不再允许单独指向根目录之外的路径，确保切换记忆目录时三类数据可一起迁移。
-  const globalDir = path.join(root, 'global')
-  const projectsDir = path.join(root, 'projects')
-  const workspaceRulesDir = path.join(root, 'workspace-rules')
+    : defaultMemoryBaseDir()
+  // 全局记忆 / 项目记忆 / 工作区规则默认保存在根目录下的 global、projects、workspace-rules 子目录；
+  // 也允许在根目录内单独指定（显式指定优先，但必须位于根目录之内）。
+  const pickDir = (value, fallback) => typeof value === 'string' && value.trim() !== ''
+    ? path.resolve(value.trim())
+    : fallback
+  const globalDir = pickDir(cfg.globalDir, path.join(root, 'global'))
+  const projectsDir = pickDir(cfg.projectsDir, path.join(root, 'projects'))
+  const workspaceRulesDir = pickDir(cfg.workspaceRulesDir, path.join(root, 'workspace-rules'))
   return { root, globalDir, projectsDir, workspaceRulesDir }
 }
 
 function sanitizeStoredSettings(raw) {
   const result = {}
   if (!isObject(raw)) return result
-  // 旧版本曾单独保存 globalDir / projectsDir；现在固定派生自 root，读取时忽略并丢弃这两个遗留键。
-  const cleaned = { ...raw }
-  delete cleaned.globalDir
-  delete cleaned.projectsDir
-  const check = validateSettingsPatch(cleaned, undefined)
-  Object.assign(result, check.settings)
+  for (const key of BOOLEAN_KEYS) {
+    if (key in raw && typeof raw[key] === 'boolean') result[key] = raw[key]
+  }
+  for (const key of Object.keys(INTEGER_LIMITS)) {
+    const value = raw[key]
+    const [min, max] = INTEGER_LIMITS[key]
+    if (Number.isInteger(value) && value >= min && value <= max) result[key] = value
+  }
+  if (raw.sidebarPosition === 'top' || raw.sidebarPosition === 'bottom') result.sidebarPosition = raw.sidebarPosition
+  for (const key of PATH_KEYS) {
+    if (!(key in raw)) continue
+    try {
+      result[key] = normalizePathValue(key, raw[key])
+    } catch {
+      // 单个非法路径键直接丢弃，避免整份设置失效
+    }
+  }
+  // 旧版本遗留的子目录若不在根目录内或互相冲突，丢弃子目录配置并回退为根目录自动派生
+  try {
+    validateDirectoryRelations(result, undefined)
+  } catch {
+    delete result.globalDir
+    delete result.projectsDir
+    delete result.workspaceRulesDir
+  }
   return result
 }
 
@@ -98,7 +131,7 @@ export function writeSavedSettings(file, settings) {
   for (const key of MANAGED_SETTINGS_KEYS) {
     if (Object.prototype.hasOwnProperty.call(settings, key)) payload[key] = settings[key]
   }
-  const temp = `${file}.${process.pid}.${Date.now()}.tmp`
+  const temp = `${file}.${process.pid}.${Date.now()}-${Math.random().toString(36).slice(2)}.tmp`
   fs.writeFileSync(temp, `${JSON.stringify(payload, null, 2)}\n`, 'utf8')
   try {
     fs.renameSync(temp, file)
@@ -106,6 +139,73 @@ export function writeSavedSettings(file, settings) {
     try { fs.unlinkSync(temp) } catch { /* ignore */ }
     throw error
   }
+}
+
+function normalizePathValue(key, value) {
+  if (typeof value !== 'string') throw new Error(`配置项 ${key} 必须是路径字符串`)
+  const trimmed = value.trim()
+  if (trimmed === '') return ''
+  if (trimmed.includes('\0')) throw new Error(`配置项 ${key} 包含非法字符`)
+  if (!path.isAbsolute(trimmed)) throw new Error(`配置项 ${key} 必须是绝对路径（例如 E:\\\\DeepSeekHarness\\\\home\\\\memory）`)
+  const resolved = path.resolve(trimmed)
+  try {
+    if (fs.existsSync(resolved) && !fs.statSync(resolved).isDirectory()) {
+      throw new Error(`配置项 ${key} 指向的是文件而不是目录：${resolved}`)
+    }
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith('配置项')) throw error
+  }
+  return resolved
+}
+
+function effectiveRootDir(patch, currentConfig) {
+  const rawRoot = patch && 'root' in patch
+    ? patch.root
+    : (isObject(currentConfig) ? currentConfig.root : undefined)
+  if (typeof rawRoot === 'string' && rawRoot.trim() !== '') return path.resolve(rawRoot.trim())
+  return defaultMemoryBaseDir()
+}
+
+/**
+ * 校验三类记忆目录与根目录的关系：
+ * - 显式指定的全局记忆/项目记忆/工作区规则目录必须严格位于根目录之内（不能等于根目录）；
+ * - 三者不能相同或互相嵌套。
+ */
+function validateDirectoryRelations(patch, currentConfig) {
+  const root = effectiveRootDir(patch, currentConfig)
+  const oldRoot = isObject(currentConfig) && typeof currentConfig.root === 'string' && currentConfig.root.trim() !== ''
+    ? path.resolve(currentConfig.root.trim())
+    : defaultMemoryBaseDir()
+  const rootChanged = !samePath(root, oldRoot)
+  const dirs = {}
+  for (const { key, name, label } of SUBDIR_KEYS) {
+    let raw
+    if (patch && key in patch) raw = patch[key]
+    else if (isObject(currentConfig)) raw = currentConfig[key]
+    // 旧值/补丁值恰好是旧根目录下的默认子目录时视为“跟随根目录”，换根后自动改为新根目录下的默认子目录。
+    if (rootChanged && typeof raw === 'string' && raw.trim() !== '' && samePath(raw, path.join(oldRoot, name))) {
+      raw = ''
+    }
+    if (typeof raw === 'string' && raw.trim() !== '') {
+      const dir = path.resolve(raw.trim())
+      if (!isInside(dir, root)) {
+        throw new Error(`配置项 ${key} 必须位于记忆根目录内（${label}）：${dir}（根目录：${root}）`)
+      }
+      dirs[key] = dir
+    } else {
+      dirs[key] = path.join(root, name)
+    }
+  }
+  for (let i = 0; i < SUBDIR_KEYS.length; i++) {
+    for (let j = i + 1; j < SUBDIR_KEYS.length; j++) {
+      const a = dirs[SUBDIR_KEYS[i].key]
+      const b = dirs[SUBDIR_KEYS[j].key]
+      if (samePath(a, b) || isInside(a, b) || isInside(b, a)) {
+        throw new Error(`全局记忆、项目记忆、工作区规则目录不能相同或互相嵌套：${a} / ${b}`)
+      }
+    }
+  }
+  return { root, ...dirs }
 }
 
 /**
@@ -140,24 +240,22 @@ export function validateSettingsPatch(patch, currentConfig) {
   }
   for (const key of PATH_KEYS) {
     if (!(key in patch)) continue
-    const value = patch[key]
-    if (typeof value !== 'string') throw new Error(`配置项 ${key} 必须是路径字符串`)
-    const trimmed = value.trim()
-    if (trimmed === '') {
-      result[key] = ''
-      continue
-    }
-    if (trimmed.includes('\0')) throw new Error(`配置项 ${key} 包含非法字符`)
-    if (!path.isAbsolute(trimmed)) throw new Error(`配置项 ${key} 必须是绝对路径（例如 E:\\\\DeepSeekHarness\\\\home\\\\memory）`)
-    const resolved = path.resolve(trimmed)
-    try {
-      if (fs.existsSync(resolved) && !fs.statSync(resolved).isDirectory()) {
-        throw new Error(`配置项 ${key} 指向的是文件而不是目录：${resolved}`)
+    result[key] = normalizePathValue(key, patch[key])
+  }
+  const resolved = validateDirectoryRelations(result, currentConfig)
+  const oldRoot = isObject(currentConfig) && typeof currentConfig.root === 'string' && currentConfig.root.trim() !== ''
+    ? path.resolve(currentConfig.root.trim())
+    : defaultMemoryBaseDir()
+  if (!samePath(resolved.root, oldRoot)) {
+    // 根目录变化时，原本跟随旧根目录默认子目录的路径（无论是旧保存值还是本次提交值）改为跟随新根目录。
+    for (const { key, name } of SUBDIR_KEYS) {
+      const oldDefault = path.join(oldRoot, name)
+      if (key in result) {
+        if (result[key] === '' || samePath(result[key], oldDefault)) result[key] = resolved[key]
+      } else if (isObject(currentConfig) && typeof currentConfig[key] === 'string' && currentConfig[key].trim() !== '' && samePath(currentConfig[key], oldDefault)) {
+        result[key] = resolved[key]
       }
-    } catch (error) {
-      if (error instanceof Error && error.message.startsWith('配置项')) throw error
     }
-    result[key] = resolved
   }
 
   return { settings: result }
@@ -203,7 +301,7 @@ function sameFileBytes(a, b) {
   }
 }
 
-function samePath(a, b) {
+export function samePath(a, b) {
   const left = path.resolve(a)
   const right = path.resolve(b)
   return process.platform === 'win32' ? left.toLowerCase() === right.toLowerCase() : left === right
@@ -211,7 +309,7 @@ function samePath(a, b) {
 
 function isInside(child, parent) {
   const relative = path.relative(path.resolve(parent), path.resolve(child))
-  return relative !== '' && !relative.startsWith('..') && !path.isAbsolute(relative)
+  return relative !== '' && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)
 }
 
 /**

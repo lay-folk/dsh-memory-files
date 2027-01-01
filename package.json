@@ -1,6 +1,6 @@
 {
   "name": "dsh-memory-files",
-  "version": "0.3.4",
+  "version": "0.4.0",
   "license": "MIT",
   "author": "lay-folk",
   "repository": {
@@ -8,6 +8,9 @@
     "url": "git+https://github.com/lay-folk/dsh-memory-files.git"
   },
   "homepage": "https://github.com/lay-folk/dsh-memory-files#readme",
+  "bugs": {
+    "url": "https://github.com/lay-folk/dsh-memory-files/issues"
+  },
   "type": "module",
   "main": "index.js",
   "description": "DSH 长期记忆（Markdown 文件系统）：每轮自动注入全局与当前项目 MEMORY.md 索引，提供 memory_search / memory_read / memory_write / memory_forget 与 memory_workspace_rules 工具，按工作区隔离项目记忆与工作区规则，并在 Web 端提供记忆管理面板与设置页。",

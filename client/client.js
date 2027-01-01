@@ -57,6 +57,14 @@
         return error.message || String(error);
       }
 
+      function rulesSyncFailureNote(list) {
+        var failed = Array.isArray(list) ? list.filter(function (r) { return r && r.ok === false; }) : [];
+        if (failed.length === 0) return '';
+        return '；工作区规则刷新失败：' + failed.map(function (r) {
+          return (r.folder || r.workspace || '规则') + (r.error ? '（' + r.error + '）' : '');
+        }).join('；');
+      }
+
       function openMemoryPanel() {
         refreshOverview().catch(function () { /* surfaced via store.error */ });
         try {
@@ -116,6 +124,46 @@
           if (value && value.settings) setSidebarPlacement(value.settings.sidebarPosition);
           return value;
         }, function (error) {
+          if (seq === store.seq) setStore({ loading: false, loaded: true, error: errorText(error) });
+          throw error;
+        });
+      }
+
+      function isMissingRefreshEndpoint(error) {
+        var text = String((error && error.message) || error || '');
+        return /no fake handler|未知接口|unknown[\s-]?endpoint/i.test(text);
+      }
+
+      function fallbackOverviewRefresh() {
+        // 兼容未实现 memory.refresh 的旧版宿主：退回仅读取概览
+        return refreshOverview().then(function () { return null; });
+      }
+
+      /**
+       * 【刷新】按钮：先让宿主按记忆目录磁盘现状重建索引与工作区规则（memory.refresh），
+       * 再用返回的最新概览更新界面；旧版宿主无该接口时退回 memory.overview。
+       */
+      function refreshMemory() {
+        var seq = ++store.seq;
+        setStore({ loading: true, error: null });
+        return rpcCall('memory.refresh', {}).then(function (response) {
+          if (response && response.ok === true) {
+            var value = response.value;
+            var overview = value && value.overview ? value.overview : null;
+            if (!overview) return fallbackOverviewRefresh();
+            if (seq !== store.seq) return value;
+            setStore({ overview: overview, loading: false, loaded: true, error: null });
+            if (overview.settings) setSidebarPlacement(overview.settings.sidebarPosition);
+            return value;
+          }
+          var err = response && response.error;
+          var code = err && err.code;
+          if (code === 'not-found' || code === 'unknown-endpoint') return fallbackOverviewRefresh();
+          var error = new Error((err && err.message) || '刷新失败');
+          if (seq === store.seq) setStore({ loading: false, loaded: true, error: errorText(error) });
+          throw error;
+        }, function (error) {
+          if (isMissingRefreshEndpoint(error)) return fallbackOverviewRefresh();
           if (seq === store.seq) setStore({ loading: false, loaded: true, error: errorText(error) });
           throw error;
         });
@@ -240,6 +288,9 @@
         var s = settings || {};
         return {
           root: typeof s.root === 'string' ? s.root : '',
+          globalDir: typeof s.globalDir === 'string' ? s.globalDir : '',
+          projectsDir: typeof s.projectsDir === 'string' ? s.projectsDir : '',
+          workspaceRulesDir: typeof s.workspaceRulesDir === 'string' ? s.workspaceRulesDir : '',
           inject: s.inject !== false,
           workspaceRules: s.workspaceRules !== false,
           autoSync: s.autoSync === true,
@@ -294,11 +345,15 @@
         var pickingState = useState(null);
         var picking = pickingState[0];
         var setPicking = pickingState[1];
+        var dirtyRef = useRef(false);
+        dirtyRef.current = dirty;
 
         useEffect(function () { ensureOverviewLoaded(); }, []);
 
         useEffect(function () {
           if (!settings) return;
+          // 用户已修改但未保存时，后台概览刷新不得覆盖草稿。
+          if (dirtyRef.current || saving) return;
           setDraft(toDraft(settings));
           setDirty(false);
         }, [settingsSig]);
@@ -316,8 +371,29 @@
 
         var roots = overview.roots || {};
         var defaults = overview.defaults || {};
+        var joinPath = function (base, name) {
+          if (!base) return '';
+          var trimmed = String(base).replace(/[\\/]+$/, '');
+          if (trimmed === '') return '/' + name;
+          var sep = trimmed.indexOf('/') >= 0 && trimmed.indexOf('\\') < 0 ? '/' : '\\';
+          return trimmed + sep + name;
+        };
         var update = function (key, value) {
           var next = Object.assign({}, draft);
+          if (key === 'root') {
+            var oldRoot = typeof draft.root === 'string' ? draft.root.trim() : '';
+            var newRoot = typeof value === 'string' ? value.trim() : '';
+            var subKeys = [['globalDir', 'global'], ['projectsDir', 'projects'], ['workspaceRulesDir', 'workspace-rules']];
+            for (var i = 0; i < subKeys.length; i++) {
+              var subKey = subKeys[i][0];
+              var subName = subKeys[i][1];
+              var current = typeof draft[subKey] === 'string' ? draft[subKey].trim() : '';
+              // 仅当子目录原本跟随旧根目录的默认子目录时，才随根目录输入一起联动更新。
+              if (current === '' || (oldRoot && current === joinPath(oldRoot, subName))) {
+                next[subKey] = newRoot ? joinPath(newRoot, subName) : '';
+              }
+            }
+          }
           next[key] = value;
           setDraft(next);
           setDirty(true);
@@ -346,6 +422,10 @@
           }
           if (result.settings && result.settings.sidebarPosition) setSidebarPlacement(result.settings.sidebarPosition);
           var migrated = result.migrated;
+          var refreshed = result.rulesRefreshed;
+          var refreshedCount = Array.isArray(refreshed) ? refreshed.filter(function (item) { return item && item.ok; }).length : 0;
+          var refreshNote = refreshedCount > 0 ? '已刷新 ' + refreshedCount + ' 份已有工作区规则的目录路径。' : '';
+          if (result.rulesRefreshWarning) refreshNote += result.rulesRefreshWarning;
           if (migrated && Array.isArray(migrated.items) && migrated.items.length > 0) {
             var totalFiles = 0;
             var totalCopies = 0;
@@ -354,13 +434,15 @@
               totalCopies += Number(migrated.items[i].copyCount) || 0;
             }
             var text = '设置已保存，已迁移 ' + migrated.items.length + ' 个目录（共 ' + totalFiles + ' 个文件，本次复制 ' + totalCopies + ' 个）。';
-            if (migrated.warning) {
-              setNotice({ tone: 'warn', text: text + migrated.warning });
+            if (migrated.warning || result.rulesRefreshWarning) {
+              setNotice({ tone: 'warn', text: text + refreshNote + (migrated.warning || '') });
             } else {
-              setNotice({ tone: 'ok', text: text });
+              setNotice({ tone: 'ok', text: text + refreshNote });
             }
+          } else if (result.rulesRefreshWarning) {
+            setNotice({ tone: 'warn', text: '设置已保存并生效。' + refreshNote });
           } else {
-            setNotice({ tone: 'ok', text: '设置已保存并生效。' });
+            setNotice({ tone: 'ok', text: '设置已保存并生效。' + refreshNote });
           }
           return true;
         }
@@ -396,9 +478,21 @@
           setError(null);
         }
 
-        function chooseFolder(key) {
+        function folderPicker() {
+          var desktop = typeof globalThis !== 'undefined' ? globalThis.__DSH_DIRECTORY_PICKER__ : undefined;
+          if (desktop && typeof desktop.pick === 'function') {
+            return function () { return desktop.pick(); };
+          }
           var workspace = lookupService('uiWorkspace');
-          if (!workspace || typeof workspace.pickDirectory !== 'function') {
+          if (workspace && typeof workspace.pickDirectory === 'function') {
+            return function () { return workspace.pickDirectory(); };
+          }
+          return null;
+        }
+
+        function chooseFolder(key) {
+          var pick = folderPicker();
+          if (!pick) {
             setError('当前环境不支持选择文件夹，请直接输入路径');
             return;
           }
@@ -406,7 +500,7 @@
           setError(null);
           setNotice(null);
           Promise.resolve()
-            .then(function () { return workspace.pickDirectory(); })
+            .then(function () { return pick(); })
             .then(function (picked) {
               setPicking(null);
               if (typeof picked === 'string' && picked.length > 0) {
@@ -527,17 +621,12 @@
 
           h('section', { className: 'dmf-card' },
             h('div', { className: 'dmf-card-title' }, '记忆目录'),
-            h('div', { className: 'dmf-card-desc' }, '所有记忆文件都以 Markdown 保存。只需指定一个记忆根目录，全局记忆、项目记忆与工作区规则固定保存在其下的独立子目录中；修改目录后点击“保存设置”，若旧目录中存在记忆文件，会先询问是否整体迁移。'),
+            h('div', { className: 'dmf-card-desc' }, '所有记忆文件都以 Markdown 保存。填写记忆根目录后会自动创建 global、projects、workspace-rules 三个子目录，保存后三个实际目录路径会回写到下方输入框；也可以手动指定子目录或点击“选择文件夹”，但必须位于根目录之内。修改目录后点击“保存设置”，若旧目录中存在记忆文件，会先询问是否整体迁移。'),
             pathField('root', '记忆根目录', '留空使用默认位置。当前生效：' + (roots.root || '—'), '留空使用默认根目录'),
-            h('div', { className: 'dmf-derived-dirs' },
-              h('div', { className: 'dmf-field' },
-                h('span', { className: 'dmf-label' }, '自动派生的子目录（随根目录）'),
-                h('code', { className: 'dmf-path-readonly' }, '全局记忆：' + (roots.globalDir || '—')),
-                h('code', { className: 'dmf-path-readonly' }, '项目记忆：' + (roots.projectsDir || '—')),
-                h('code', { className: 'dmf-path-readonly' }, '工作区规则：' + (roots.workspaceRulesDir || '—')),
-                h('div', { className: 'dmf-field-help' }, '三组数据始终保存在根目录下的 global、projects、workspace-rules 子目录中；每个工作区按工作区 ID 在 workspace-rules 下独立保存 rules.md 与 state.json。切换根目录时三类数据会一起迁移。')
-              )
-            )
+            pathField('globalDir', '全局记忆目录', '留空自动使用根目录下的 global 子目录；当前生效：' + (roots.globalDir || '—'), '留空自动派生（根目录\\global）'),
+            pathField('projectsDir', '项目记忆目录', '留空自动使用根目录下的 projects 子目录；当前生效：' + (roots.projectsDir || '—'), '留空自动派生（根目录\\projects）'),
+            pathField('workspaceRulesDir', '工作区规则目录', '留空自动使用根目录下的 workspace-rules 子目录；当前生效：' + (roots.workspaceRulesDir || '—'), '留空自动派生（根目录\\workspace-rules）'),
+            h('div', { className: 'dmf-field-help' }, '每个工作区在 workspace-rules 下以“项目标题-工作区 ID”独立保存 rules.md 与 state.json；三个目录必须位于根目录之内且不能互相重叠。切换根目录时，仍为默认子目录的路径会自动跟随新根目录，三类数据会一起迁移。')
           ),
 
           h('section', { className: 'dmf-card' },
@@ -552,7 +641,7 @@
               checked: draft.workspaceRules,
               onChange: function (value) { update('workspaceRules', value); },
               label: '启用工作区规则',
-              desc: '按工作区 ID 在独立目录生成并注入强制遵守的 rules.md 索引。',
+              desc: '按工作区在“项目标题-工作区 ID”独立目录生成并注入强制遵守的 rules.md 索引。',
             }),
             h(CheckField, {
               checked: draft.autoSync,
@@ -570,7 +659,7 @@
           h('section', { className: 'dmf-card' },
             h('div', { className: 'dmf-card-title' }, '侧边栏入口'),
             h('div', { className: 'dmf-field' },
-              h('span', { className: 'dmf-label' }, '记忆力入口位置'),
+              h('span', { className: 'dmf-label' }, '记忆管理入口位置'),
               h('div', { className: 'dmf-seg', role: 'radiogroup', 'aria-label': '侧边栏入口位置' },
                 h('button', {
                   type: 'button', role: 'radio', 'aria-checked': draft.sidebarPosition === 'top',
@@ -772,6 +861,11 @@
             options: { adapt: adapt, overwrite: overwrite },
           }).then(unwrapRpc).then(function (value) {
             setRun({ running: false, error: null, result: value });
+            if (value && value.overview) {
+              store.seq += 1;
+              setStore({ overview: value.overview, loading: false, loaded: true, error: null });
+              if (value.overview.settings) setSidebarPlacement(value.overview.settings.sidebarPosition);
+            }
             refreshOverview().catch(function () {});
           }, function (err) {
             setRun({ running: false, error: errorText(err), result: null });
@@ -847,7 +941,7 @@
                 var value = event.target.value;
                 if (value === '__new__') {
                   setNewMode(true);
-                  if (!slug) setSlug(sanitizeSlug(dir.split(/[\\/]/).filter(Boolean).pop().replace(/^workspace$/, '')));
+                  if (!slug) setSlug(sanitizeSlug(((dir.split(/[\\/]/).filter(Boolean).pop()) || '').replace(/^workspace$/, '')));
                 } else {
                   setNewMode(false);
                   setSlug(value);
@@ -924,7 +1018,17 @@
                 h('input', {
                   className: 'dmf-input is-mono',
                   value: dir,
-                  onChange: function (e) { setDir(e.target.value); },
+                  onChange: function (e) {
+                    setDir(e.target.value);
+                    // 来源目录改动后，旧目录的扫描结果与勾选不再可信，必须清空并作废在途扫描。
+                    if (run.running) return;
+                    manualScanSeq.current += 1;
+                    if (scan.data || scan.error || scan.loading) {
+                      setScan({ loading: false, error: null, data: null });
+                      setSel({});
+                      setRun({ running: false, error: null, result: null });
+                    }
+                  },
                   placeholder: '来源目录，例如 C:\\Users\\<用户>\\.qoder-cn\\memory',
                 }),
                 h('button', {
@@ -1002,6 +1106,13 @@
         var edit = editState[0];
         var setEdit = editState[1];
         var fileSeqRef = useRef(0);
+        var saveSeqRef = useRef(0);
+        var editRef = useRef(edit);
+        var fileRef = useRef(file);
+        var selKeyRef = useRef('');
+        var loadedKeyRef = useRef('');
+        editRef.current = edit;
+        fileRef.current = file;
         var rootRef = useRef(null);
         var collapsedState = useState({ global: true, projects: true, rules: true });
         var collapsed = collapsedState[0];
@@ -1015,6 +1126,9 @@
         var deleteState = useState({ open: false, busy: false, error: null });
         var deleting = deleteState[0];
         var setDeleting = deleteState[1];
+        var flashState = useState(null);
+        var flash = flashState[0];
+        var setFlash = flashState[1];
         function toggleGroup(key) {
           var next = Object.assign({}, collapsed);
           next[key] = !next[key];
@@ -1051,14 +1165,18 @@
               .then(unwrapRpc)
               .then(function (value) {
                 if (stopped) return;
+                var validVersion = !!(value && typeof value.version === 'number' && isFinite(value.version));
                 var changed = watchVersion !== null && !!(value && value.changed);
-                if (value && typeof value.version === 'number') watchVersion = value.version;
+                if (validVersion) watchVersion = value.version;
+                if (!validVersion && !changed) { scheduleRetry(); return; }
                 if (!changed) { watchLoop(); return; }
                 refreshOverview({ silent: true })
                   .then(function () {
                     if (stopped) return;
                     setTick(function (v) { return v + 1; });
-                    watchLoop();
+                    // 版本号异常但确实报告了变更：刷新一次后走退避重试，避免紧循环。
+                    if (validVersion) watchLoop();
+                    else scheduleRetry();
                   }, scheduleRetry);
               }, scheduleRetry);
           }
@@ -1070,13 +1188,31 @@
         }, []);
 
         var selKey = selKeyOf(sel);
+        selKeyRef.current = selKey;
+        function editDirtyNow() {
+          var e = editRef.current;
+          var f = fileRef.current;
+          return !!(e && e.active && e.text !== ((f && f.data && f.data.content) || ''));
+        }
+        function safeSetSel(next) {
+          if (editRef.current && editRef.current.saving) return;
+          if (selKeyOf(next) === selKeyOf(sel)) return;
+          if (editDirtyNow() && typeof window !== 'undefined' && typeof window.confirm === 'function'
+            && !window.confirm('当前文件有未保存的修改，切换后将丢失，是否继续？')) return;
+          setFlash(null);
+          setSel(next);
+        }
         useEffect(function () {
           if (!sel) {
+            loadedKeyRef.current = '';
             setFile({ loading: false, error: null, data: null });
             return;
           }
           var payload = toFilePayload(sel);
           if (!payload) return;
+          // 同一文件的外部刷新（长轮询/收尾刷新）不得覆盖正在编辑的未保存内容。
+          if (loadedKeyRef.current === selKey && editDirtyNow()) return;
+          loadedKeyRef.current = selKey;
           var seq = ++fileSeqRef.current;
           setEdit({ active: false, text: '', saving: false, error: null, notice: '' });
           setFile({ loading: true, error: null, data: null });
@@ -1103,6 +1239,20 @@
             var entries = project && Array.isArray(project.entries) ? project.entries : [];
             if (!project || !entries.some(function (entry) { return entry.file === sel.file; })) {
               setSel(project ? { type: 'project', slug: sel.slug, file: 'MEMORY.md' } : { type: 'global', file: 'MEMORY.md' });
+            }
+          } else if (sel.type === 'project') {
+            var projectExists = (Array.isArray(latest.projects) ? latest.projects : []).some(function (p) { return p.slug === sel.slug; });
+            if (!projectExists) setSel({ type: 'global', file: 'MEMORY.md' });
+          } else if (sel.type === 'rules') {
+            var ruleDirs = Array.isArray(latest.rules) ? latest.rules : [];
+            if (!ruleDirs.some(function (r) { return r.folder === sel.folder; })) {
+              // 规则目录改名后优先回退到同一工作区，其余情况回退到首份规则。
+              var sameWorkspace = ruleDirs.filter(function (r) {
+                return (sel.workspaceId && r.workspaceId === sel.workspaceId)
+                  || (!sel.workspaceId && ((sel.workspaceSlug && r.workspaceSlug === sel.workspaceSlug) || (sel.title && r.title === sel.title)));
+              })[0];
+              var targetRule = sameWorkspace || ruleDirs[0];
+              setSel(targetRule ? { type: 'rules', folder: targetRule.folder, file: 'rules.md' } : { type: 'global', file: 'MEMORY.md' });
             }
           }
         }, [store.state.overview]);
@@ -1136,38 +1286,49 @@
 
         var selectModule = function (type) {
           setView('browse');
-          if (type === 'global') { setSel({ type: 'global', file: 'MEMORY.md' }); return; }
+          if (type === 'global') {
+            // 点击全局分组标题只折叠/展开，不把正在查看的条目强制切回索引。
+            if (sel && sel.type === 'global') return;
+            safeSetSel({ type: 'global', file: 'MEMORY.md' });
+            return;
+          }
           if (type === 'projects') {
             if (sel && sel.type === 'project' && projects.some(function (p) { return p.slug === sel.slug; })) return;
-            if (projects.length > 0) setSel({ type: 'project', slug: projects[0].slug, file: 'MEMORY.md' });
+            if (projects.length > 0) safeSetSel({ type: 'project', slug: projects[0].slug, file: 'MEMORY.md' });
             else setSel(null);
             return;
           }
           if (type === 'rules') {
             if (sel && sel.type === 'rules' && rules.some(function (r) { return r.folder === sel.folder; })) return;
-            if (rules.length > 0) setSel({ type: 'rules', folder: rules[0].folder, file: 'rules.md' });
+            if (rules.length > 0) safeSetSel({ type: 'rules', folder: rules[0].folder, workspaceId: rules[0].workspaceId, workspaceSlug: rules[0].workspaceSlug, file: 'rules.md' });
             else setSel(null);
           }
         };
 
         var selectProject = function (project) {
           if (sel && sel.type === 'project' && sel.slug === project.slug) {
-            if (sel.file !== 'MEMORY.md') setSel({ type: 'project', slug: project.slug, file: 'MEMORY.md' });
+            if (sel.file !== 'MEMORY.md') safeSetSel({ type: 'project', slug: project.slug, file: 'MEMORY.md' });
           } else {
-            setSel({ type: 'project', slug: project.slug, file: 'MEMORY.md' });
+            safeSetSel({ type: 'project', slug: project.slug, file: 'MEMORY.md' });
           }
         };
 
         var selectRule = function (rule) {
           if (sel && sel.type === 'rules' && sel.folder === rule.folder) {
-            if (sel.file !== 'rules.md') setSel({ type: 'rules', folder: rule.folder, file: 'rules.md' });
+            if (sel.file !== 'rules.md') safeSetSel({ type: 'rules', folder: rule.folder, workspaceId: rule.workspaceId, workspaceSlug: rule.workspaceSlug, file: 'rules.md' });
           } else {
-            setSel({ type: 'rules', folder: rule.folder, file: 'rules.md' });
+            safeSetSel({ type: 'rules', folder: rule.folder, workspaceId: rule.workspaceId, workspaceSlug: rule.workspaceSlug, file: 'rules.md' });
           }
         };
 
         var doRefresh = function () {
-          refreshOverview().then(function () {
+          if (editRef.current && editRef.current.saving) return;
+          if (editDirtyNow()) {
+            if (typeof window === 'undefined' || typeof window.confirm !== 'function') return;
+            if (!window.confirm('当前文件有未保存的修改，刷新将丢弃这些修改，是否继续？')) return;
+            setEdit({ active: false, text: '', saving: false, error: null, notice: '' });
+          }
+          refreshMemory().then(function () {
             setTick(function (value) { return value + 1; });
           }, function () { /* store holds the error */ });
         };
@@ -1214,7 +1375,7 @@
                   label: 'MEMORY.md',
                   subtitle: '索引 · ' + globalEntries.length + ' 条记忆',
                   active: !!(sel && sel.type === 'global' && sel.file === 'MEMORY.md'),
-                  onClick: function () { setSel({ type: 'global', file: 'MEMORY.md' }); },
+                  onClick: function () { safeSetSel({ type: 'global', file: 'MEMORY.md' }); },
                 }),
                 globalEntries.map(function (entry) {
                   return h(FileRow, {
@@ -1223,7 +1384,7 @@
                     subtitle: entry.file + (entry.description ? ' · ' + entry.description : ''),
                     title: entry.file + '\n' + (entry.description || ''),
                     active: !!(sel && sel.type === 'global' && sel.file === entry.file),
-                    onClick: function () { setSel({ type: 'global', file: entry.file }); },
+                    onClick: function () { safeSetSel({ type: 'global', file: entry.file }); },
                   });
                 })
               )
@@ -1261,7 +1422,7 @@
                                 label: 'MEMORY.md',
                                 subtitle: '索引 · ' + entries.length + ' 条',
                                 active: !!(sel && sel.type === 'project' && sel.slug === project.slug && sel.file === 'MEMORY.md'),
-                                onClick: function () { setSel({ type: 'project', slug: project.slug, file: 'MEMORY.md' }); },
+                                onClick: function () { safeSetSel({ type: 'project', slug: project.slug, file: 'MEMORY.md' }); },
                               }),
                               entries.map(function (entry) {
                                 return h(FileRow, {
@@ -1270,7 +1431,7 @@
                                   subtitle: entry.file + (entry.description ? ' · ' + entry.description : ''),
                                   title: entry.file + '\n' + (entry.description || ''),
                                   active: !!(sel && sel.type === 'project' && sel.slug === project.slug && sel.file === entry.file),
-                                  onClick: function () { setSel({ type: 'project', slug: project.slug, file: entry.file }); },
+                                  onClick: function () { safeSetSel({ type: 'project', slug: project.slug, file: entry.file }); },
                                 });
                               })
                             )
@@ -1311,13 +1472,13 @@
                                 label: 'rules.md',
                                 subtitle: '工作区强制规则',
                                 active: !!(sel && sel.type === 'rules' && sel.folder === rule.folder && sel.file === 'rules.md'),
-                                onClick: function () { setSel({ type: 'rules', folder: rule.folder, file: 'rules.md' }); },
+                                onClick: function () { safeSetSel({ type: 'rules', folder: rule.folder, workspaceId: rule.workspaceId, workspaceSlug: rule.workspaceSlug, title: rule.title, file: 'rules.md' }); },
                               }),
                               h(FileRow, {
                                 label: 'state.json',
                                 subtitle: '规则状态记录',
                                 active: !!(sel && sel.type === 'rules' && sel.folder === rule.folder && sel.file === 'state.json'),
-                                onClick: function () { setSel({ type: 'rules', folder: rule.folder, file: 'state.json' }); },
+                                onClick: function () { safeSetSel({ type: 'rules', folder: rule.folder, workspaceId: rule.workspaceId, workspaceSlug: rule.workspaceSlug, title: rule.title, file: 'state.json' }); },
                               })
                             )
                           : null
@@ -1363,12 +1524,15 @@
           var target = sel;
           var payload = toFilePayload(target);
           if (!payload) return;
+          setFlash(null);
           setDeleting({ open: true, busy: true, error: null });
-          rpcCall('memory.file.delete', payload).then(unwrapRpc).then(function () {
+          rpcCall('memory.file.delete', payload).then(unwrapRpc).then(function (result) {
             setDeleting({ open: false, busy: false, error: null });
             setEdit({ active: false, text: '', saving: false, error: null, notice: '' });
             if (target.type === 'project') setSel({ type: 'project', slug: target.slug, file: 'MEMORY.md' });
             else setSel({ type: 'global', file: 'MEMORY.md' });
+            var deleteRuleFailures = rulesSyncFailureNote(result && result.rulesSynced);
+            if (deleteRuleFailures) setFlash('已删除文件' + deleteRuleFailures);
             refreshOverview().catch(function () { /* surfaced via store.error */ });
           }, function (err) {
             setDeleting({ open: true, busy: false, error: errorText(err) });
@@ -1379,12 +1543,22 @@
           var payload = toFilePayload(sel);
           if (!payload) return;
           payload.content = edit.text;
+          var saveSeq = ++saveSeqRef.current;
+          var targetSelKey = selKeyRef.current;
           setEdit(function (prev) { return Object.assign({}, prev, { saving: true, error: null, notice: '' }); });
           rpcCall('memory.file.save', payload).then(unwrapRpc).then(function (value) {
+            if (saveSeq !== saveSeqRef.current) return;
+            if (selKeyRef.current !== targetSelKey) {
+              // 响应返回前已切换文件：不覆盖当前文件内容，只刷新概览与索引。
+              refreshOverview().catch(function () { /* refresh error surfaced via store */ });
+              return;
+            }
             setFile({ loading: false, error: null, data: value });
-            setEdit({ active: false, text: '', saving: false, error: null, notice: '已保存' });
+            setEdit({ active: false, text: '', saving: false, error: null, notice: '已保存' + rulesSyncFailureNote(value && value.rulesSynced) });
             refreshOverview().catch(function () { /* refresh error surfaced via store */ });
           }, function (err) {
+            if (saveSeq !== saveSeqRef.current) return;
+            if (selKeyRef.current !== targetSelKey) return;
             setEdit(function (prev) { return Object.assign({}, prev, { saving: false, error: errorText(err) }); });
           });
         };
@@ -1450,6 +1624,7 @@
           previewContent = h('div', { className: 'dmf-empty dmf-empty-main' }, h(Spinner));
         }
 
+        var flashBanner = flash ? h('div', { className: 'dmf-pane-pad' }, h('div', { className: 'dmf-banner is-warn' }, h('span', null, flash))) : null;
         var rightPane = h('section', { className: 'dmf-content' },
           h('div', { className: 'dmf-preview-head' },
             h('div', { className: 'dmf-breadcrumb', title: breadcrumb }, breadcrumb),
@@ -1478,6 +1653,7 @@
               }, '删除')
             )
           ),
+          flashBanner,
           previewContent
         );
 
@@ -1510,7 +1686,7 @@
                 h('div', { className: 'dmf-title' }, view === 'settings' ? '记忆管理 · 设置' : (view === 'import' ? '记忆管理 · 导入' : '记忆管理')),
                 h('div', { className: 'dmf-subtitle' }, view === 'settings'
                   ? '配置记忆目录、注入与自动同步，以及侧边栏入口位置'
-                  : (view === 'import' ? '从其他记忆系统导入全局记忆、项目记忆与工作区规则' : '查看全局记忆、项目记忆与工作区规则'))
+                  : (view === 'import' ? '从其他记忆系统导入全局记忆与项目记忆' : '查看全局记忆、项目记忆与工作区规则'))
               )
             ),
             h('div', { className: 'dmf-header-actions' },
@@ -1587,7 +1763,6 @@
         '.dmf-editor-foot{display:flex;align-items:center;justify-content:space-between;gap:10px;flex:none}',
         '.dmf-editor-status{font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary,#7d8290)}',
         '.dmf-editor-status.is-error{color:var(--dsw-alias-state-error-primary,#ff8f8f)}',
-        '.dmf-edit-notice{color:var(--dsw-alias-state-success-primary,#6fd39a)}',
         '.dmf-empty{display:flex;align-items:center;justify-content:center;gap:8px;padding:18px;font-size:12.5px;color:var(--dsw-alias-label-secondary,#a9adb8)}',
         '.dmf-empty-main{flex:1;flex-direction:column;text-align:center;gap:6px}',
         '.dmf-empty-title{font-size:13px;font-weight:600;color:var(--dsw-alias-label-primary,#e8e9ed)}',
@@ -1637,8 +1812,6 @@
         '.dmf-check input[type="checkbox"]{flex:none;width:15px;height:15px;margin:1px 0 0;accent-color:var(--dsw-alias-link,#7aa2ff);cursor:pointer}',
         '.dmf-check-body{display:flex;flex-direction:column;gap:2px;min-width:0}',
         '.dmf-check-title{font-size:12.5px;line-height:18px;font-weight:500}',
-        '.dmf-path-readonly{display:block;padding:7px 10px;border:1px dashed var(--dsw-alias-border-l2,#3a3d45);border-radius:8px;background:var(--dsw-alias-bg-layer-2,#22252c);font-family:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace;font-size:11.5px;line-height:17px;word-break:break-all;color:var(--dsw-alias-label-secondary,#b8bcc4)}',
-        '.dmf-derived-dirs{display:flex;flex-direction:column;gap:6px;padding:10px 12px;border:1px solid var(--dsw-alias-border-subtle,#2c2f36);border-radius:10px;background:var(--dsw-alias-bg-layer-1,rgba(0,0,0,.12))}',
         '.dmf-seg{display:inline-flex;align-self:flex-start;border:1px solid var(--dsw-alias-border-l2,#3a3d45);border-radius:999px;overflow:hidden;background:var(--dsw-alias-bg-layer-2,#22252c)}',
         '.dmf-seg-btn{appearance:none;border:0;background:transparent;color:var(--dsw-alias-label-secondary,#b8bcc4);font:inherit;font-size:12px;line-height:1;padding:7px 12px;cursor:pointer;white-space:nowrap}',
         '.dmf-seg-btn:hover:not(.is-on){background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.14))}',
