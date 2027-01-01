@@ -646,6 +646,10 @@ test('settings form saves with keep decision and moves sidebar entry top to bott
   assert.equal(textOf(narrowTree).trim(), '')
   assert.equal(findAll(narrowTree, (n) => n.type === 'button')[0].props['aria-label'], '打开记忆管理')
   const footerBtn = findAll(wideTree, (n) => n.type === 'button')[0]
+  const footerCss = (clientSource.match(/\.dmf-footer-btn\{[^}]*\}/) || [''])[0]
+  assert.match(footerCss, /color:var\(--dsw-alias-label-primary/)
+  assert.match(footerCss, /font:inherit/)
+  assert.doesNotMatch(footerCss, /font-size:/)
   footerBtn.props.onClick()
   assert.deepEqual(harness.panelSelections, ['dsh-memory-files'])
 
